@@ -1,0 +1,190 @@
+/* ============================================================
+   SLHub 统一设计系统 (Design Tokens)
+   现代 SaaS 教育风：明亮、亲和、简洁、适合儿童学习
+   ============================================================ */
+
+/* 注册听写背景色变量为 <color> 类型，使其变化可被 transition 平滑过渡
+   （避免切词/进入界面时背景渐变硬跳变造成的「闪一下」）。
+   不被支持的浏览器会忽略 @property，回退为即时切换，不影响功能。 */
+@property --bg-a { syntax: '<color>'; inherits: true; initial-value: #aebcff; }
+@property --bg-b { syntax: '<color>'; inherits: true; initial-value: #cfd8ff; }
+@property --bg-c { syntax: '<color>'; inherits: true; initial-value: #e3d4f6; }
+
+:root {
+  /* 主色：学习蓝 / 活力绿 */
+  --brand: #3b6cff;
+  --brand-soft: #eaf0ff;
+  --brand-hover: #2f5be0;
+  --accent: #28c76f;
+  --accent-soft: #e6f8ef;
+  --accent-hover: #21b362;
+
+  /* 中性色 */
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --text: #1f2329;
+  --text-secondary: #8a94a6;
+  --border: #eef1f6;
+
+  /* 圆角 / 阴影 */
+  --radius-sm: 10px;
+  --radius: 16px;
+  --radius-lg: 22px;
+  --shadow-card: 0 6px 22px rgba(31, 35, 41, 0.06);
+  --shadow-hover: 0 12px 30px rgba(59, 108, 255, 0.16);
+
+  /* 布局 */
+  --page-max: 1500px;
+  --sidebar-w: 232px;
+
+  /* 毛玻璃（Glassmorphism）参数：弹窗卡片/菜单统一引用，避免散落重复 */
+  --glass-bg: rgba(255, 255, 255, 0.5);
+  --glass-bg-strong: rgba(255, 255, 255, 0.62);
+  --glass-blur: 12px;
+  --glass-saturate: 160%;
+  --glass-border: rgba(255, 255, 255, 0.55);
+  --glass-shadow: 0 10px 30px rgba(31, 41, 55, 0.12);
+}
+
+/* 共享磨砂卡片基类：听写批改 / 词语管理弹窗的卡片复用，避免重复定义。
+   各弹窗再用 .wo-card / .wt-card 追加特有规则（序号、间隔色等）。 */
+.glass-card {
+  border: 2px solid rgba(208, 213, 221, 0.6);
+  border-left: 5px solid #3b6cff;
+  border-radius: 12px;
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  padding: 10px 12px 12px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  margin-bottom: 12px;
+}
+
+/* 覆盖 Element Plus 主题变量 */
+:root {
+  --el-color-primary: #3b6cff;
+  --el-color-primary-light-3: #6f93ff;
+  --el-color-primary-light-5: #a8c0ff;
+  --el-color-primary-light-7: #d6e1ff;
+  --el-color-primary-light-8: #eaf0ff;
+  --el-color-primary-light-9: #f3f6ff;
+  --el-color-primary-dark-2: #2f5be0;
+  --el-color-success: #28c76f;
+  --el-border-radius-base: 10px;
+  --el-border-radius-small: 8px;
+  --el-border-radius-round: 16px;
+  --el-font-size-base: 14px;
+}
+
+/* 全局基础 */
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  font-family: 'Helvetica Neue', Helvetica, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 统一卡片观感 */
+.el-card {
+  border: none !important;
+  border-radius: var(--radius) !important;
+  box-shadow: var(--shadow-card) !important;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+/* 统一按钮质感 */
+.el-button {
+  font-weight: 500;
+  border-radius: var(--radius-sm);
+  transition: transform 0.12s ease, box-shadow 0.18s ease, background 0.18s ease;
+}
+.el-button:active {
+  transform: scale(0.96);
+}
+.el-button--primary {
+  box-shadow: 0 6px 14px rgba(59, 108, 255, 0.28);
+}
+.el-button--success {
+  box-shadow: 0 6px 14px rgba(40, 199, 111, 0.28);
+}
+
+/* 统一对话框圆角 */
+.el-dialog {
+  border-radius: var(--radius-lg) !important;
+}
+.el-dialog__header {
+  font-weight: 600;
+}
+
+/* 下拉选项挂在 body，需全局样式：词库选择项内音标/翻译左对齐排列 */
+.el-select-dropdown__item {
+  display: flex;
+  align-items: center;
+}
+
+/* 统一输入框 */
+.el-input__wrapper {
+  border-radius: var(--radius-sm) !important;
+}
+
+/* 统一菜单选中态（浅色侧边栏用） */
+.el-menu {
+  border-right: none !important;
+  background: transparent !important;
+}
+
+/* 页面进入动画 */
+@keyframes page-fade {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.page-enter {
+  animation: page-fade 0.32s ease both;
+}
+
+/* ===== 移动端全局适配（PWA 手机界面） ===== */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body {
+  overflow-x: hidden;
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+}
+/* 关闭移动端点击高亮，提升原生 App 观感 */
+* {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
+/* 触摸元素禁止文本选择，避免长按选中 */
+button,
+.el-button {
+  -webkit-user-select: none;
+  user-select: none;
+}
+@media (max-width: 768px) {
+  :root {
+    --el-font-size-base: 15px;
+  }
+  /* 弹窗底部按钮避开 iPhone 底部 home indicator 安全区 */
+  .el-dialog__footer {
+    padding-bottom: calc(16px + env(safe-area-inset-bottom)) !important;
+  }
+}

@@ -1,0 +1,12 @@
+# 依赖
+node_modules/
+
+# Vite 配置编译临时产物 (启动 dev/build 时生成, 无害但污染目录)
+vite.config.js.timestamp-*.mjs
+vite.config.ts.timestamp-*.mjs
+
+# 构建产物 (由 build-frontend.sh 输出到 backend/static)
+dist/
+
+# 日志
+*.log

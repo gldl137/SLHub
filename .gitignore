@@ -1,0 +1,58 @@
+# =============================================================================
+# SLHub .gitignore
+# =============================================================================
+
+# ---- 依赖 / 构建产物（体积大，源仓库不提交） ----
+node_modules/
+app/frontend/node_modules/
+
+# 后端 Python 依赖（scripts/start-backend.sh 自动安装到此目录）
+pip-packages/
+app/pip-packages/
+app/backend/pip-packages/
+
+# ffmpeg 静态二进制（build-frontend / 启动脚本按需下载，约 460MB）
+dependencies/
+app/dependencies/
+
+# 前端构建产物（scripts/build-frontend.sh 生成到 backend/static，由 FastAPI 托管）
+app/backend/static/
+
+# ---- 运行时数据（含数据库 / 密钥 / 听写照片 / 日志，禁止上传） ----
+data/
+app/data/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# ---- 日志 / 临时文件 ----
+*.log
+*.tmp
+*.temp
+_tmp*
+~$*
+
+# ---- 本地环境变量 / 密钥 ----
+.env
+.env.*
+*.local
+
+# ---- IDE / 操作系统 ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Vite 配置编译临时产物 ----
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*

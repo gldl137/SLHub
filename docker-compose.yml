@@ -1,0 +1,34 @@
+# SLHub docker-compose (单容器: 后端 + 已构建前端同源托管, 端口 1985)
+# 用法:
+#   1) 拉取已发布镜像直接运行:
+#      docker compose up -d
+#   2) 或本地构建后运行 (需先 bash app/scripts/build-frontend.sh 生成 backend/static):
+#      将下方 image 改为 build: { context: ./app, dockerfile: Dockerfile }
+#
+# 数据持久化:
+#   - ./app/data  -> /app/data  (词库/听写记录/配置, 必须挂载)
+#   ffmpeg 已内置镜像 (/app/dependencies/ffmpeg), 无需挂载
+services:
+  slhub:
+    # 已发布镜像 (docker hub)
+    image: gldl137/slhub:1.0.1
+    # 本地构建 (二选一, 注释掉上面 image 行后启用):
+    # build:
+    #   context: ./app
+    #   dockerfile: Dockerfile
+    container_name: python-cs
+    restart: unless-stopped
+    ports:
+      - "1985:1985"
+    environment:
+      - PORT=1985
+      - DATA_DIR=/app/data
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./app/data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:1985/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
