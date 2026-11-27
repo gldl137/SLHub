@@ -480,7 +480,14 @@
             <p class="setting-tip">HA 自动化需订阅同一个主题。</p>
           </div>
           <div class="setting-control control-wide">
-            <el-input v-model="mqttTopic" placeholder="slhub/dictation/daily" clearable />
+            <el-select v-model="mqttTopic" placeholder="请选择发布主题" style="width: 100%">
+              <el-option
+                v-for="item in mqttTopicOptions"
+                :key="item.value"
+                :label="item.label"
+                :value="item.value"
+              />
+            </el-select>
           </div>
         </div>
         <div class="setting-row">
@@ -803,7 +810,11 @@ const mqttBroker = ref('')
 const mqttPort = ref(1883)
 const mqttUser = ref('')
 const mqttPassword = ref('')
-const mqttTopic = ref('slhub/dictation/daily')
+// 发布主题只允许从预设列表选择；后续新增播报功能时在这里追加即可
+const mqttTopicOptions = [
+  { value: 'slhub/dictation/daily', label: 'slhub/dictation/daily（每日学习播报）' },
+]
+const mqttTopic = ref(mqttTopicOptions[0].value)
 const mqttReportHour = ref(20)
 const mqttReportMinute = ref(0)
 const savingMqtt = ref(false)
@@ -866,7 +877,12 @@ async function load() {
     if (data && data.mqtt_port != null) mqttPort.value = Number(data.mqtt_port) || 1883
     if (data && data.mqtt_user != null) mqttUser.value = data.mqtt_user
     if (data && data.mqtt_password != null) mqttPassword.value = data.mqtt_password
-    if (data && data.mqtt_topic != null) mqttTopic.value = data.mqtt_topic
+    // 主题只允许预设值；老配置里若有自定义主题，回退到第一项，避免下拉框显示空白
+    if (data && data.mqtt_topic != null) {
+      mqttTopic.value = mqttTopicOptions.some((o) => o.value === data.mqtt_topic)
+        ? data.mqtt_topic
+        : mqttTopicOptions[0].value
+    }
     if (data && data.mqtt_report_hour != null) mqttReportHour.value = Number(data.mqtt_report_hour)
     if (data && data.mqtt_report_minute != null) mqttReportMinute.value = Number(data.mqtt_report_minute)
   } catch {
