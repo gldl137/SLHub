@@ -7,6 +7,10 @@ import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 
 import App from './App.vue'
 import router from './router'
+import { setupMessage } from './utils/message'
+
+// 顶部提示统一：2 秒自动消失 + 相同文案不重复弹（必须在任何 ElMessage 调用之前安装）
+setupMessage()
 
 const app = createApp(App)
 

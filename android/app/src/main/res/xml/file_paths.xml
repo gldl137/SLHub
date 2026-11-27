@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 相机拍照的临时输出目录（cache/captures），仅本应用与授权的相机 App 可访问 -->
+<paths>
+    <cache-path name="captures" path="captures/" />
+</paths>

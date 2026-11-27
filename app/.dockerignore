@@ -27,3 +27,8 @@ scripts/common.sh
 
 # 依赖安装缓存
 /root/.cache/pip
+
+# ffmpeg 依赖: 只把 dependencies/ffmpeg 本体送进构建上下文 (Dockerfile 只 COPY 它),
+# 解压出来的文档/手册页和源码包不进上下文, 避免每次 build 上传上百 MB
+dependencies/*.tar.xz
+dependencies/ffmpeg-master-latest-linux64-lgpl

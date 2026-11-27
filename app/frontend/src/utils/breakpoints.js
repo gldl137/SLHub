@@ -8,16 +8,43 @@ export const BREAKPOINT_MOBILE = 768
 export const BREAKPOINT_TABLET = 1024
 export const BREAKPOINT_CARD_DIALOG = 834
 
-import { ref, onMounted, onUnmounted, onBeforeUnmount } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 
-// 统一的「手机端」判定（≤768px）。返回响应式 ref，自动跟随窗口尺寸。
+// 模块级共享状态：所有组件共用同一个 matchMedia 监听（只挂一次），
+// 避免每个使用方各挂一个 window resize 监听
+const sharedIsMobile = ref(
+  typeof window !== 'undefined' &&
+    (window.matchMedia
+      ? window.matchMedia(`(max-width: ${BREAKPOINT_MOBILE}px)`).matches
+      : window.innerWidth <= BREAKPOINT_MOBILE)
+)
+let bound = false
+let mql = null
+
+function bindShared() {
+  if (bound || typeof window === 'undefined') return
+  bound = true
+  if (window.matchMedia) {
+    mql = window.matchMedia(`(max-width: ${BREAKPOINT_MOBILE}px)`)
+    const onChange = (e) => {
+      sharedIsMobile.value = e.matches
+    }
+    // 现代浏览器走 change 事件（无需轮询 resize）
+    if (mql.addEventListener) mql.addEventListener('change', onChange)
+    else mql.addListener(onChange) // 旧 WebView 兜底
+    return
+  }
+  // 无 matchMedia 的极旧内核：退回 resize 轮询
+  window.addEventListener('resize', () => {
+    sharedIsMobile.value = window.innerWidth <= BREAKPOINT_MOBILE
+  })
+}
+
+// 统一的「手机端」判定（≤768px）。返回共享响应式 ref，自动跟随窗口尺寸。
 // 用法：const isMobile = useIsMobile()
 export function useIsMobile() {
-  const isMobile = ref(typeof window !== 'undefined' && window.innerWidth <= BREAKPOINT_MOBILE)
-  function onResize() {
-    isMobile.value = window.innerWidth <= BREAKPOINT_MOBILE
-  }
-  onMounted(() => window.addEventListener('resize', onResize))
-  onBeforeUnmount(() => window.removeEventListener('resize', onResize))
-  return isMobile
+  onMounted(bindShared)
+  // 首个使用方可能在挂载前就读取，立即绑定一次
+  bindShared()
+  return sharedIsMobile
 }

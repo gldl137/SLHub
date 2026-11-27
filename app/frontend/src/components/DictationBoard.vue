@@ -1,5 +1,10 @@
 <template>
-  <div class="board" v-loading="loading" :style="boardBgStyle" :class="themeClass">
+  <div
+    class="board"
+    v-loading="loading"
+    :style="boardBgStyle"
+    :class="[themeClass, { 'is-switching': switching }]"
+  >
     <!-- 1、液态彩虹波浪背景（Mesh 网格渐变 + 模糊光斑） -->
     <div class="board-mesh" aria-hidden="true"></div>
     <div class="board-stars" aria-hidden="true">
@@ -27,32 +32,65 @@
     <template v-else>
       <!-- 2、彩虹描边单词卡片 -->
       <div class="flash-card">
+        <!-- 学习模式：卡片顶部上单元 / 下单元（切换到上一个 / 下一个单元卡片） -->
+        <div v-if="mode === 'study'" class="card-groupbar">
+          <el-button
+            class="group-btn"
+            text
+            :icon="DArrowLeft"
+            :disabled="!hasPrevUnit"
+            @click="switchUnit(-1)"
+          >
+            上单元
+          </el-button>
+          <el-button
+            class="group-btn"
+            text
+            :disabled="!hasNextUnit"
+            @click="switchUnit(1)"
+          >
+            下单元
+            <el-icon class="group-btn__arrow"><DArrowRight /></el-icon>
+          </el-button>
+        </div>
         <div class="flash-card-inner">
           <div
             class="current-word"
-            :class="{ masked: !revealed, mastered: currentMastered }"
+            :class="{
+              masked: !revealed,
+              mastered: currentMastered,
+              'is-clickable': mode === 'study',
+            }"
+            :title="mode === 'study' ? '点击音标/拼音播放，点击词语或注释切换显示' : ''"
+            @click="onWordClick"
           >
-            <span class="word-text">{{ revealed && currentItem ? currentItem.word : maskText }}</span>
+            <!-- 学习模式：词语、注释各自点击切换显示（隐藏时用 5 个 * ）；
+                 音标 / 拼音点击只负责播放音频，不改变显隐 -->
+            <span class="word-text" @click.stop="onWordTextClick">{{ wordText }}</span>
             <span
               v-if="subject === 'english'"
               class="phonetic"
               :class="{ visible: currentItem && (revealed ? !!currentItem.phonetic : true) }"
-            >{{ revealed ? currentItem?.phonetic : maskText }}</span>
+              @click.stop="onPhoneticClick"
+            >{{ phoneticText }}</span>
             <span
               v-if="subject === 'english'"
               class="pinyin"
               :class="{ visible: currentItem && (revealed ? !!currentItem.translation : true) }"
-            >{{ revealed ? currentItem?.translation : maskText }}</span>
+              @click.stop="onTransClick"
+            >{{ transText }}</span>
             <span
               v-else
               class="pinyin pinyin-zh"
               :class="{ visible: currentItem && (revealed ? !!currentItem.pinyin : true) }"
-            >{{ revealed ? currentItem?.pinyin : maskText }}</span>
+              @click.stop="onPhoneticClick"
+            >{{ pinyinText }}</span>
             <span
               v-if="subject !== 'english'"
               class="zhushi"
               :class="{ visible: currentItem && (revealed ? !!currentItem.translation : true) }"
-            >{{ revealed ? currentItem?.translation : maskText }}</span>
+              @click.stop="onTransClick"
+            >{{ transText }}</span>
           </div>
           <audio ref="audioRef" :src="currentAudio" @ended="onEnded" @canPlay="onCanPlay" />
         </div>
@@ -60,6 +98,13 @@
 
       <!-- 5、底部毛玻璃播放器面板 -->
       <div class="player-panel">
+        <!-- 学习模式：间隔倒计时（橙色文字，总数进度条上方，常驻显示不跳动：
+             连播等待时显示剩余秒数，其余时候显示当前间隔设置） -->
+        <div v-if="mode === 'study'" class="study-countdown">
+          <span class="study-countdown__text">
+            {{ status === 'waiting' ? `${countdown} 秒后播下一个` : `间隔 ${interval} 秒` }}
+          </span>
+        </div>
         <!-- 4、单词计数总数进度条（位于播放按钮上方） -->
         <div
           class="candy-slider candy-slider--total"
@@ -179,44 +224,9 @@
           </div>
         </div>
 
-        <!-- 学习模式：随机按钮 + 掌握按钮（位于掌握进度条正下方，并排显示） -->
-        <div v-if="mode === 'study'" class="master-action">
-          <el-button
-            class="bubble bubble--purple shuffle-btn study-shuffle"
-            :class="{ active: shuffle }"
-            circle
-            :icon="MagicStick"
-            @click="toggleShuffle"
-            title="切换随机 / 顺序"
-          />
-          <el-button
-            class="bubble bubble--master"
-            :class="{ 'is-mastered': currentMastered }"
-            circle
-            :icon="Check"
-            @click="toggleMastered"
-            :title="currentMastered ? '取消掌握' : '标记为已掌握'"
-          />
-        </div>
-
-        <template v-if="mode === 'dictation'">
-          <!-- 间隔滑块 -->
-          <div class="candy-slider candy-slider--interval">
-            <el-progress
-              class="prog-bar"
-              :percentage="intervalProgress"
-              :show-text="false"
-              :stroke-width="10"
-              :color="SLIDER_GRADIENT"
-            />
-            <div class="prog-meta">
-              <span class="prog-val meta-left">{{ interval }}s</span>
-              <span class="prog-label">间隔</span>
-              <span class="prog-val meta-right">{{ countdown }}s</span>
-            </div>
-          </div>
-          <!-- 间隔加减 -->
-          <div class="speed">
+        <!-- 学习模式：间隔加减 + 随机 + 掌握（同一行，位于掌握进度条正下方） -->
+        <div v-if="mode === 'study'" class="master-action master-action--with-interval">
+          <div class="speed speed--inline">
             <span class="speed-label">间隔</span>
             <el-button
               class="bubble bubble--mini bubble--blue"
@@ -235,13 +245,86 @@
             />
             <span class="speed-unit">秒</span>
           </div>
-          <!-- 听写报完：提示上传听写内容（图标按钮在上方按钮组，这里只有文字） -->
-          <div v-if="status === 'ended'" class="upload-hint">
-            <span class="upload-hint__text">请上传听写内容</span>
+          <el-button
+            class="bubble bubble--purple shuffle-btn study-shuffle"
+            :class="{ active: shuffle }"
+            circle
+            :icon="MagicStick"
+            @click="toggleShuffle"
+            title="切换随机 / 顺序"
+          />
+          <el-button
+            class="bubble bubble--master"
+            :class="{ 'is-mastered': currentMastered }"
+            circle
+            :icon="Check"
+            @click="toggleMastered"
+            :title="currentMastered ? '取消掌握' : '标记为已掌握'"
+          />
+          <!-- 收藏按钮：紧挨「掌握」按钮 -->
+          <el-button
+            class="bubble bubble--fav"
+            :class="{ 'is-fav': currentFavorite }"
+            circle
+            :icon="currentFavorite ? StarFilled : Star"
+            :disabled="!currentItem"
+            :title="currentFavorite ? '取消收藏当前词语' : '收藏当前词语'"
+            @click="toggleFavorite"
+          />
+          <!-- 单词本按钮：紧挨收藏按钮 -->
+          <el-button
+            class="bubble bubble--wordbook"
+            :class="{ 'is-in-wordbook': isWordInWordbooks(currentWordForWordbook) }"
+            circle
+            :icon="Collection"
+            :disabled="!currentItem"
+            title="加入单词本"
+            @click="openWordbookPicker"
+          />
+        </div>
+
+        <!-- 间隔进度条（仅听写模式：显示倒计时进度；学习模式只用下面的间隔加减） -->
+        <div v-if="mode === 'dictation'" class="candy-slider candy-slider--interval">
+          <el-progress
+            class="prog-bar"
+            :percentage="intervalProgress"
+            :show-text="false"
+            :stroke-width="10"
+            :color="SLIDER_GRADIENT"
+          />
+          <div class="prog-meta">
+            <span class="prog-val meta-left">{{ interval }}s</span>
+            <span class="prog-label">间隔</span>
+            <span class="prog-val meta-right">{{ countdown }}s</span>
           </div>
-        </template>
+        </div>
+        <!-- 间隔加减（仅听写模式；学习模式的间隔控件已与随机/掌握按钮同排） -->
+        <div v-if="mode === 'dictation'" class="speed">
+          <span class="speed-label">间隔</span>
+          <el-button
+            class="bubble bubble--mini bubble--blue"
+            circle
+            :icon="Minus"
+            :disabled="interval <= 0"
+            @click="changeInterval(-1)"
+          />
+          <span class="interval-val">{{ interval }}</span>
+          <el-button
+            class="bubble bubble--mini bubble--blue"
+            circle
+            :icon="Plus"
+            :disabled="interval >= 15"
+            @click="changeInterval(1)"
+          />
+          <span class="speed-unit">秒</span>
+        </div>
+        <!-- 听写报完：提示上传听写内容（图标按钮在上方按钮组，这里只有文字） -->
+        <div v-if="mode === 'dictation' && status === 'ended'" class="upload-hint">
+          <span class="upload-hint__text">请上传听写内容</span>
+        </div>
       </div>
     </template>
+    <WordbookPicker v-model="wordbookPickerOpen" :word="wordbookPickerWord" />
   </div>
 </template>
 
@@ -260,8 +343,14 @@ import {
   Plus,
   DArrowLeft,
   DArrowRight,
+  Star,
+  StarFilled,
+  Collection,
 } from '@element-plus/icons-vue'
 import dictationApi from '@/api/dictation'
+import { favoriteIdsFor, syncFavorites, setFavorite } from '@/utils/favorites-store'
+import { isWordInWordbooks, syncWordbookMembers } from '@/utils/wordbook-store'
+import WordbookPicker from './WordbookPicker.vue'
 
 // iOS 橘红色滑块填充色
 const SLIDER_GRADIENT = 'linear-gradient(90deg, #ff8a66 0%, #ff5a3d 100%)'
@@ -280,12 +369,17 @@ const props = defineProps({
   filterIds: { type: Array, default: () => null },
   // 音量 0-100，0 表示静音，由父组件（弹窗头部）控制
   volume: { type: Number, default: 80 },
+  // 学习模式顶部「上一组 / 下一组」：同年级下是否存在上一个 / 下一个单元卡片
+  hasPrevUnit: { type: Boolean, default: false },
+  hasNextUnit: { type: Boolean, default: false },
 })
-const emit = defineEmits(['finished', 'started'])
+const emit = defineEmits(['finished', 'started', 'switch-unit', 'study-count'])
 // 首次真正播放一个词后触发 started（仅一次），供父组件立即把卡片标记为"待检"
 let startedEmitted = false
 
 const loading = ref(false)
+// 切换单元（上一组/下一组）过渡中：旧内容保持可见但禁止交互，数据到达后原地替换
+const switching = ref(false)
 // 单词主题背景：根据当前播放的单词词义决定渐变配色与专属动效（而非随机色）
 // key 为关键词（含常见同义词），value 为 { colors:[a,b,c], theme:<动画类名> }
 const THEME_MAP = [
@@ -388,6 +482,8 @@ const countdown = computed(() => {
 const needGesture = ref(false)
 const revealed = ref(false) // 词语是否已显示
 const shuffle = ref(true) // 是否随机播放（默认开启）
+// 设置项：已听写过的词语排到后面（后端 settings.seen_last，词条带 seen 标记）
+const seenLast = ref(false)
 
 // 学习模式：已掌握的词语（按 allWords 原始下标记录），本地保存
 const mastered = ref([]) // 已掌握词在 allWords 中的下标数组
@@ -426,17 +522,25 @@ async function loadHeard() {
     heard.value = []
   }
 }
+// 「已学习次数」的口径：由后端在该单元「全部掌握」时统一 +1
+// （见 database.set_unit_progress），不再按"进入学习界面 / 播放过词"计数。
+// 全掌握后这里读取后端返回的 study_times，通知父组件刷新卡片上的「已学习 N 次」。
+
 async function saveMastered() {
+  let studyTimes = null
   try {
-    await dictationApi.setProgress({
+    const res = await dictationApi.setProgress({
       subject: props.subject,
       grade: props.grade,
       unit: props.unit,
       mastered: mastered.value,
     })
+    // 后端在「从未全掌握 → 全掌握」这一刻把 study_times +1，并随响应返回最新值
+    if (res && res.study_times != null) studyTimes = Number(res.study_times) || 0
   } catch (e) {
     /* ignore */
   }
+  if (studyTimes != null) emit('study-count', studyTimes)
   // 当前界面(plan)是否全部掌握：重学"只学错误词"时当前界面是错误词，全掌握即重学完成
   const planAllMastered = plan.value.length > 0 && planMasteredCount.value === plan.value.length
   // 当前界面全部掌握 → 持久化"已解决"(study_fail='pass')，刷新页面后学习按钮仍保持"已学习"。
@@ -481,11 +585,17 @@ watch(
   (w) => { if (w) applyThemeForWord(w) },
   { immediate: true }
 )
+// 注意：切换词语（上一首 / 下一首 / 自动连播）时**保持**用户当前的显示状态，
+// 不在这里重置 wordHidden / transHidden，避免每换一个词就要重新点一次隐藏。
 // 进度计数：听写模式按"已播放数量 / 总词数"显示（续听时含历史断点，如 5/24），
 // 而非按随机后的当前序号或剩余数量；学习模式沿用原序号显示。
-const progressTotal = computed(() =>
-  props.mode === 'study' ? plan.value.length : allWords.value.length || plan.value.length
-)
+const progressTotal = computed(() => {
+  if (props.mode === 'study') return plan.value.length
+  // repeat > 1 时同一个词会在 words 里重复出现，而 playedOrder 按词 id 去重，
+  // 分母必须同样按 id 去重，否则进度条永远到不了 100%（停在 1/repeat）
+  const ids = new Set(allWords.value.map((w) => w.id))
+  return ids.size || plan.value.length
+})
 const progressCurrent = computed(() =>
   props.mode === 'study' ? currentIndex.value + 1 : playedOrder.value.length
 )
@@ -497,16 +607,126 @@ const intervalProgress = computed(() => {
   return Math.min(100, (elapsed / interval.value) * 100)
 })
 const currentAudio = computed(() => currentItem.value?.audio || '')
-// 隐藏时用固定 7 个 * 作为掩码（不随词语长度变化）
-const MASK = '*******'
-const maskText = computed(() => MASK)
+
+// 收藏：全局共享 Set，播放器/批改表格/收藏页任一处变更都会同步到这里
+const favoriteIds = computed(() => favoriteIdsFor(props.subject, props.grade, props.unit))
+const currentFavorite = computed(() => {
+  const item = currentItem.value
+  return !!item && favoriteIds.value.has(Number(item.id))
+})
+// 播放器的词语对象本身不带单元上下文，补齐后单词本按钮才能正确判断状态
+const currentWordForWordbook = computed(() => {
+  const item = currentItem.value
+  if (!item) return null
+  return {
+    ...item,
+    subject: props.subject,
+    grade: props.grade,
+    unit: props.unit,
+  }
+})
+function loadFavorites() {
+  return Promise.all([
+    syncFavorites(props.subject, props.grade, props.unit),
+    syncWordbookMembers(props.subject, props.grade, props.unit),
+  ])
+}
+async function toggleFavorite() {
+  const item = currentItem.value
+  if (!item || !props.subject || !props.grade || !props.unit) return
+  const wasFavorite = currentFavorite.value
+  const key = Number(item.id)
+  const set = favoriteIds.value
+  if (wasFavorite) set.delete(key)
+  else set.add(key) // 乐观更新
+  try {
+    await setFavorite(
+      {
+        subject: props.subject,
+        grade: props.grade,
+        unit: props.unit,
+        word_id: item.id,
+        word: item.word || '',
+        pinyin: item.pinyin || '',
+        phonetic: item.phonetic || '',
+        translation: item.translation || '',
+        audio: item.audio || '',
+      },
+      !wasFavorite
+    )
+    ElMessage.success(wasFavorite ? '已取消收藏' : '已收藏，可在「收藏」页面查看')
+  } catch (e) {
+    if (wasFavorite) set.add(key)
+    else set.delete(key)
+    ElMessage.error('收藏操作失败，请重试')
+  }
+}
+
+// 单词本：收藏按钮旁打开选择弹窗
+const wordbookPickerOpen = ref(false)
+const wordbookPickerWord = ref(null)
+function openWordbookPicker() {
+  const item = currentWordForWordbook.value
+  if (!item) return
+  wordbookPickerWord.value = { ...item }
+  wordbookPickerOpen.value = true
+}
+
+// 隐藏时的固定掩码（不随词语长度变化）：
+//   学习模式点击隐藏用 5 个 *；
+//   听写模式沿用原来的 7 个（听写界面保持原样，不受学习模式改造影响）。
+const MASK = '*****'
+const MASK_DICTATION = '*******'
+
+// 学习模式的独立显隐：词语 / 注释 各自点击切换；音标、拼音始终显示（点它播放音频）
+const wordHidden = ref(false)
+const transHidden = ref(false)
+const wordText = computed(() => {
+  if (!currentItem.value) return props.mode === 'study' ? MASK : MASK_DICTATION
+  if (props.mode === 'study') return wordHidden.value ? MASK : currentItem.value.word
+  return revealed.value ? currentItem.value.word : MASK_DICTATION
+})
+// 音标 / 拼音：
+//   学习模式——始终显示（点击可播放音频）；
+//   听写模式——保持原样，跟随 revealed 统一用 * 遮挡（听写时不能给发音提示）。
+const phoneticText = computed(() => {
+  if (!currentItem.value) return props.mode === 'study' ? '' : MASK_DICTATION
+  if (props.mode === 'study') return currentItem.value.phonetic || ''
+  return revealed.value ? currentItem.value.phonetic || '' : MASK_DICTATION
+})
+// 中文：拼音行（英文卡片的「音标」位置）
+const pinyinText = computed(() => {
+  if (!currentItem.value) return props.mode === 'study' ? '' : MASK_DICTATION
+  if (props.mode === 'study') return currentItem.value.pinyin || ''
+  return revealed.value ? currentItem.value.pinyin || '' : MASK_DICTATION
+})
+// 注释行（英语 / 中文通用）
+const transText = computed(() => {
+  if (!currentItem.value) return props.mode === 'study' ? MASK : MASK_DICTATION
+  if (props.mode === 'study') return transHidden.value ? MASK : currentItem.value.translation || ''
+  return revealed.value ? currentItem.value.translation || '' : MASK_DICTATION
+})
 
 let waitTimer = null
 let countTimer = null
 let wakeLock = null // 屏幕常亮锁（Screen Wake Lock）
 
-// 播放期间保持屏幕常亮，避免手机息屏/锁屏（兼容不支持该 API 的浏览器）
+// APK（WebView）兜底：非 https 页面不是安全上下文，没有 navigator.wakeLock，
+// 改由原生 FLAG_KEEP_SCREEN_ON 保持常亮（SLHubAndroid 桥在 MainActivity 里注册）
+function setNativeKeepScreenOn(on) {
+  try {
+    const bridge = window.SLHubAndroid
+    if (bridge && typeof bridge.setKeepScreenOn === 'function') {
+      bridge.setKeepScreenOn(!!on)
+    }
+  } catch (e) {
+    if (import.meta.env.DEV) console.warn('[SLHub] native keepScreenOn failed', e)
+  }
+}
+
+// 播放期间保持屏幕常亮，避免手机息屏/锁屏（兼容不支持该 API 的浏览器与 APK 壳）
 async function requestWakeLock() {
+  setNativeKeepScreenOn(true)
   if (!('wakeLock' in navigator)) return
   try {
     if (!wakeLock) wakeLock = await navigator.wakeLock.request('screen')
@@ -516,6 +736,7 @@ async function requestWakeLock() {
   }
 }
 function releaseWakeLock() {
+  setNativeKeepScreenOn(false)
   if (wakeLock) {
     wakeLock.release().catch((e) => {
       if (import.meta.env.DEV) console.warn('[SLHub] wakeLock release failed', e)
@@ -530,9 +751,13 @@ function onVisibilityChange() {
 
 async function load() {
   if (!props.grade || !props.unit) return
-  loading.value = true
+  // 首次进入（还没有词卡）才显示加载遮罩；切换单元时保留旧内容原地替换，
+  // 不弹遮罩，避免白色 loading 一闪
+  loading.value = plan.value.length === 0
   startedEmitted = false
   needGesture.value = false
+  // 收藏状态与词表并行加载（切换单元后同步反映当前单元的收藏情况）
+  loadFavorites()
   // 听写记录被重置（重新听写/全新听写）时：旧听写照片立即删除，避免与新一轮听写记录对不上。
   // 判定依据：resumeIds 为空 = 记录被清掉重开（非续听）；续听(resumeIds 非空)保留旧记录，不删图。
   // 兜底逻辑：无论 restart/只听错误词/直接点听写，只要记录被重置，这里都保证旧图被清掉。
@@ -574,11 +799,14 @@ async function load() {
     if (res.settings?.interval) interval.value = res.settings.interval
     // 默认随机/顺序按科目读取「默认听写设置」（语文 chinese_random / 英语 english_random）
     shuffle.value = res.settings?.random !== false
-    // 学习模式：词语始终显示，顺序播放，不自动朗读
+    seenLast.value = res.settings?.seen_last === true
+    // 学习模式：词语始终显示、按编辑顺序排列，进入时不自动播放；
+    // 用户点播放后从当前词开始，按底部「间隔」自动连播下一首
     if (props.mode === 'study') {
       shuffle.value = false
-      loadMastered()
-      loadHeard()
+      // 先等「已掌握 / 已听」进度回来再生成顺序：mastered 用于把已掌握词排到最后，
+      // 不 await 的话首次进入读到的是空数组，「已掌握置后」永远不生效
+      await Promise.all([loadMastered(), loadHeard()])
       buildPlan()
       currentIndex.value = 0
       revealed.value = true
@@ -595,41 +823,44 @@ async function load() {
     // 默认显示/隐藏词语按科目读取「默认听写设置」（语文 chinese_reveal / 英语 english_reveal，默认隐藏）
     revealed.value = res.settings?.reveal === true
     if (plan.value.length) playCurrent()
+  } catch (e) {
+    // 开启/切换单元失败：清掉旧单元数据，否则标题已是新单元、界面却还在播上一个单元的词
+    allWords.value = []
+    plan.value = []
+    currentIndex.value = 0
+    playedOrder.value = []
+    stopSpeak()
+    audioRef.value?.pause()
+    playing.value = false
+    status.value = 'idle'
+    ElMessage.error('加载词语失败：' + (e?.response?.data?.detail || e?.message || '请稍后重试'))
   } finally {
     loading.value = false
+    switching.value = false
   }
 }
 
 // 根据是否随机生成播放顺序
 function buildPlan() {
-  const list = allWords.value.slice()
+  let list = allWords.value.slice()
   if (shuffle.value) {
-    // 听写模式：随机打乱
+    // 随机播放：打乱
     for (let i = list.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1))
       ;[list[i], list[j]] = [list[j], list[i]]
     }
-    plan.value = list
-  } else if (props.mode === 'study') {
-    // 学习模式：保持编辑原始顺序，但把已掌握的词语放到最后面
-    const unmastered = []
-    const masteredList = []
-    for (const w of list) {
-      if (mastered.value.includes(w._origIdx)) masteredList.push(w)
-      else unmastered.push(w)
-    }
-    if (shuffle.value) {
-      // 学习模式开启随机：打乱未掌握区，已掌握仍置后
-      for (let i = unmastered.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1))
-        ;[unmastered[i], unmastered[j]] = [unmastered[j], unmastered[i]]
-      }
-    }
-    plan.value = unmastered.concat(masteredList)
-  } else {
-    // 听写模式（顺序）：按编辑原始顺序
-    plan.value = list
   }
+  if (props.mode === 'study') {
+    // 学习模式：已掌握的词语放到最后面
+    const unmastered = list.filter((w) => !mastered.value.includes(w._origIdx))
+    const masteredList = list.filter((w) => mastered.value.includes(w._origIdx))
+    list = unmastered.concat(masteredList)
+  }
+  if (seenLast.value) {
+    // 设置开启：已听写过的词语排到最后（稳定分区，组内保持上面的顺序）
+    list = list.filter((w) => !w.seen).concat(list.filter((w) => w.seen))
+  }
+  plan.value = list
   // 续听模式不再从 plan 中删除已播词（保留总词数以正确显示 第 X / N 进度），
   // 已播词通过 doneIds 在播放时自动跳过。doneIds 已在 load() 中根据 resumeIds 初始化。
 }
@@ -664,13 +895,93 @@ function prefetchAudio(fromIdx) {
     if (it.has_audio) continue // 已有音频，跳过
     dictationApi
       .generateAudio({ subject: props.subject, grade: props.grade, unit: props.unit, id: it.id })
-      .then(() => { it.has_audio = true }) // 生成成功标记，避免重复请求
+      .then((res) => {
+        it.has_audio = true // 生成成功标记，避免重复请求
+        // 同步回填音频地址：否则这一轮里该词仍会走浏览器朗读（可能无声）
+        if (res?.audio) it.audio = res.audio
+      })
       .catch(() => {})
   }
 }
 
+// 播放某个词的音频：
+//  - 已有音频文件 → 直接播放；
+//  - 没有音频 → 先让后端生成（edge-tts）再播，避免退回浏览器 speechSynthesis：
+//    部分安卓 WebView / 没装语音包的浏览器里 speak() 完全不出声，
+//    表现为「点了播放，按钮已变成暂停，但一点声音都没有」。
+function startItemAudio(item, onFail, isCancelled) {
+  const cancelled = () => (typeof isCancelled === 'function' ? isCancelled() : false)
+  const fail =
+    onFail ||
+    (() => {
+      needGesture.value = true
+      playing.value = false
+      status.value = 'idle'
+      speak(item.word)
+    })
+  const playNow = () =>
+    new Promise((resolve) => {
+      nextTick(() => {
+        const a = audioRef.value
+        if (!a) {
+          resolve(false)
+          return
+        }
+        a.volume = Math.max(0, Math.min(100, props.volume)) / 100
+        a.muted = props.volume === 0
+        a.load()
+        a.play().then(() => resolve(true)).catch(() => resolve(false))
+      })
+    })
+
+  // 让后端生成该词音频，成功后再播（生成失败才退回浏览器朗读）。
+  // 异步回来时若用户已暂停/切词（cancelled），丢弃结果，避免「暂停后突然出声」。
+  const generateThenPlay = () => {
+    if (item.id == null) {
+      fail()
+      return
+    }
+    dictationApi
+      .generateAudio({ subject: props.subject, grade: props.grade, unit: props.unit, id: item.id })
+      .then((res) => {
+        if (cancelled()) return
+        if (res?.status === 'ok' && res.audio) {
+          item.audio = res.audio
+          item.has_audio = true
+          playNow().then((ok) => {
+            if (!ok && !cancelled()) fail()
+          })
+          return
+        }
+        fail()
+      })
+      .catch(() => {
+        if (!cancelled()) fail()
+      })
+  }
+
+  if (!item.audio || item.has_audio === false) {
+    generateThenPlay()
+    return
+  }
+  playNow().then((ok) => {
+    if (cancelled()) return
+    // start_dictation 返回的 audio 是「预测地址」，文件可能还没生成：404 时先生成再播，
+    // 而不是直接退回浏览器朗读（部分安卓 WebView 的 speak() 完全无声）。
+    if (!ok) generateThenPlay()
+  })
+}
+
 function playCurrent() {
   clearTimers()
+  // 先停掉浏览器朗读（TTS）：学习模式点「上一首/下一首」会自动朗读词语，
+  // 若此时再点播放按钮，TTS 与音频文件会同时出声（听到两种声音），故播放前必须取消
+  stopSpeak()
+  // 学习模式：全部播完后（status=ended）再点播放，从第一首重新开始
+  if (props.mode === 'study' && status.value === 'ended') {
+    currentIndex.value = 0
+    heard.value = []
+  }
   // 续听模式：若当前词已播放过（在 doneIds 中），直接跳到下一词，不重报。
   // 同步跳过，避免对已播词空等间隔。全部跳过则结束本轮。
   if (props.mode !== 'study' && doneIds.value.size) {
@@ -720,23 +1031,52 @@ function playCurrent() {
   prefetchAudio(currentIndex.value)
   const item = currentItem.value
   if (!item) return
-  if (item.audio) {
-    nextTick(() => {
-      if (audioRef.value) {
-        audioRef.value.volume = Math.max(0, Math.min(100, props.volume)) / 100
-        audioRef.value.muted = props.volume === 0
-      }
-      audioRef.value?.load()
-      audioRef.value?.play().catch(() => {
-        needGesture.value = true
-        playing.value = false
-        status.value = 'idle'
-        speak(item.word)
-      })
-    })
-  } else {
-    speak(item.word)
-  }
+  // 异步生成/播放回来时若已暂停或已切到别的词，直接丢弃结果
+  startItemAudio(item, undefined, () => !playing.value || currentItem.value !== item)
+}
+
+// 学习模式：点击词语只播放「这个词」本身，走一次性的单次播放，
+// 不进入连播 / 间隔倒计时流程（那是底部播放按钮的功能）
+function playWordOnce() {
+  const item = currentItem.value
+  if (!item) return
+  clearTimers()
+  stopSpeak()
+  audioRef.value?.pause()
+  // 状态置 idle：onEnded 只在 playing 时才会推进下一首，播完即停
+  playing.value = false
+  status.value = 'idle'
+  // 点词同样：没有音频先生成再播（避免浏览器朗读无声），失败才退回 TTS
+  // 若期间用户点了播放按钮进入连播、或已切词，则丢弃这次的异步结果
+  startItemAudio(
+    item,
+    () => speak(item.word),
+    () => playing.value || currentItem.value !== item,
+  )
+}
+
+// 点击词语：仅学习模式生效（听写模式词语是遮住的，不响应点击）
+function onWordClick() {
+  if (props.mode !== 'study' || !plan.value.length) return
+  playWordOnce()
+}
+
+// 学习模式：点词语 → 切换显示 / 5 个 * 隐藏
+function onWordTextClick() {
+  if (props.mode !== 'study') return
+  wordHidden.value = !wordHidden.value
+}
+
+// 学习模式：点注释 → 切换显示 / 隐藏
+function onTransClick() {
+  if (props.mode !== 'study') return
+  transHidden.value = !transHidden.value
+}
+
+// 学习模式：点音标 / 拼音 → 播放当前词音频（只重播这一个词，不推进顺序）
+function onPhoneticClick() {
+  if (props.mode !== 'study' || !plan.value.length) return
+  playWordOnce()
 }
 
 function startByGesture() {
@@ -754,8 +1094,15 @@ function onCanPlay() {
   }
 }
 
+// 停止浏览器语音朗读（TTS），保证同一时刻只有一种声音在响
+function stopSpeak() {
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel()
+}
+
 function speak(text) {
   if (!('speechSynthesis' in window)) return
+  // 朗读前先停掉音频元素，避免音频与 TTS 叠加成两种声音
+  audioRef.value?.pause()
   const u = new SpeechSynthesisUtterance(text)
   u.lang = props.subject === 'chinese' ? 'zh-CN' : 'en-US'
   window.speechSynthesis.cancel()
@@ -765,19 +1112,14 @@ function speak(text) {
 function onEnded() {
   // 防重入：只有真正处于播放状态才处理，避免 ended 重复派发导致进度条被重置
   if (status.value !== 'playing') return
-  // 学习模式：手动朗读，播放完当前词语即停止，不自动前进
-  if (props.mode === 'study') {
-    playing.value = false
-    status.value = 'idle'
-    return
-  }
   if (currentIndex.value + 1 >= plan.value.length) {
-    // 整单元词语全部报完，算一次听写
+    // 最后一个词播完：结束本轮（学习 / 听写一致，不自动回卷重播）
     status.value = 'ended'
     playing.value = false
     releaseWakeLock()
     return
   }
+  // 听写 / 学习模式一致：进入间隔倒计时，到点自动播放下一首
   status.value = 'waiting'
   startWait()
 }
@@ -842,7 +1184,8 @@ async function onFileChange(e) {
   uploading.value = true
   try {
     const res = await dictationApi.uploadRecordImage(props.subject, props.grade, props.unit, file)
-    ElMessage.success('照片上传成功' + (res?.data?.notified ? '，已推送企业微信通知' : ''))
+    // 请求拦截器已把响应体解包，res 就是业务体；再取 res.data 永远拿不到 notified
+    ElMessage.success('照片上传成功' + (res?.notified ? '，已推送企业微信通知' : ''))
   } catch (err) {
     ElMessage.error(err?.response?.data?.detail || '照片上传失败')
   } finally {
@@ -853,6 +1196,7 @@ async function onFileChange(e) {
 // 暂停：停止播放与计时，保留当前词语位置，不自动前进
 function pause() {
   clearTimers()
+  stopSpeak()
   audioRef.value?.pause()
   playing.value = false
   status.value = 'paused'
@@ -860,26 +1204,42 @@ function pause() {
 }
 
 // 学习模式：上一首 / 下一首 手动切换词语
+// 切换后直接播放该词的音频（与连播同一音源，播完按间隔自动继续下一首），
+// 不再用浏览器朗读（TTS），避免与音频文件同时出声
 function switchWord(delta) {
   if (props.mode !== 'study' || !plan.value.length) return
   const target = currentIndex.value + delta
   if (target < 0 || target >= plan.value.length) return
   clearTimers()
+  stopSpeak()
   audioRef.value?.pause()
   playing.value = false
   status.value = 'idle'
   releaseWakeLock()
   currentIndex.value = target
   revealed.value = true // 学习模式词语常显
-  // 标记该词为已听（本次会话内），并朗读当前词
+  // 标记该词为已听（本次会话内），并播放当前词
   if (!heard.value.includes(currentIndex.value)) heard.value.push(currentIndex.value)
-  speak(currentItem.value?.word || '')
+  playCurrent()
 }
 function prevWord() {
   switchWord(-1)
 }
 function nextWord() {
   switchWord(1)
+}
+
+// 学习模式顶部「上一组 / 下一组」：切换到同年级下相邻的单元卡片。
+// 单元数据由父组件（Dictation.vue）持有，这里只负责停播并发出切换请求，
+// 父组件换 unit 后会重新 load 本组件。
+function switchUnit(delta) {
+  clearTimers()
+  stopSpeak()
+  audioRef.value?.pause()
+  playing.value = false
+  status.value = 'idle'
+  releaseWakeLock()
+  emit('switch-unit', delta)
 }
 
 function clearTimers() {
@@ -903,6 +1263,8 @@ watch(
 
 function reset() {
   clearTimers()
+  stopSpeak()
+  audioRef.value?.pause()
   playing.value = false
   status.value = 'idle'
   needGesture.value = false
@@ -911,16 +1273,38 @@ function reset() {
   plan.value = []
   currentIndex.value = 0
   revealed.value = false
+  wordHidden.value = false
+  transHidden.value = false
   heard.value = []
   doneIds.value = new Set()
 }
 
+// 切换单元（上一组 / 下一组）：只停播、清计时与位置，**保留旧词卡**，
+// 等新单元数据返回后由 load() 内部 buildPlan 原地整体替换。
+// 之前直接 reset() 会先清空 plan → 触发「暂无词语」空态 + 加载遮罩 → 屏幕白闪一下。
+function softSwitchUnit() {
+  clearTimers()
+  stopSpeak()
+  audioRef.value?.pause()
+  playing.value = false
+  status.value = 'idle'
+  needGesture.value = false
+  releaseWakeLock()
+  currentIndex.value = 0
+  heard.value = []
+  doneIds.value = new Set()
+  switching.value = true
+}
+
 watch(() => [props.grade, props.unit], () => {
-  reset()
+  softSwitchUnit()
 }, { immediate: false })
 
 onBeforeUnmount(() => {
   clearTimers()
+  // 离开界面时停掉仍在进行的朗读 / 音频，避免返回后残留声音
+  stopSpeak()
+  audioRef.value?.pause()
   releaseWakeLock()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   // 清理写入 :root 的全局背景变量，避免组件卸载后污染其它页面/弹窗
@@ -931,7 +1315,7 @@ onBeforeUnmount(() => {
 })
 document.addEventListener('visibilitychange', onVisibilityChange)
 
-defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
+defineExpose({ load, reset, pause, getPlayedOrder: () => playedOrder.value.slice() })
 </script>
 
 <style scoped>
@@ -1000,28 +1384,75 @@ defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
   backdrop-filter: blur(30px) saturate(180%);
   -webkit-backdrop-filter: blur(30px) saturate(180%);
   border: 1px solid rgba(255, 255, 255, 0.4);
-  /* 贴边收敛的浅色光晕（小扩散，紧贴圆角）+ 顶部内高光 */
+  /* 外阴影收紧：卡片下方只有 14px 间距就是播放面板，
+     偏移大/模糊大（10px/26px）的深色阴影会压到面板上形成一条灰带；
+     改成小偏移 + 小模糊，仅在卡片边缘留一圈淡投影 */
   box-shadow:
-    0 0 10px rgba(255, 255, 255, 0.5),
+    0 4px 12px rgba(31, 41, 55, 0.08),
     inset 0 1px 0 rgba(255, 255, 255, 0.4);
   display: flex;
+  /* 不加 overflow:hidden——它与本元素的 backdrop-filter 一起时，
+     部分安卓 WebView 会把 box-shadow 裁掉或裁成硬边（底部阴影异常）；
+     内层圆角与外层保持一致即可，无需裁切 */
+  /* 顶部「上一组 / 下一组」用绝对定位悬浮，不参与卡片内部布局 */
+  position: relative;
 }
+/* 切换单元过渡中：旧词卡保持可见，仅禁止交互，避免误操作旧单元的词语 */
+.board.is-switching .flash-card,
+.board.is-switching .player-panel,
+.board.is-switching .card-groupbar {
+  pointer-events: none;
+}
+/* 学习模式：单词卡片顶部的「上一组 / 下一组」（浮在卡片上层，不切割卡片玻璃质感） */
+.card-groupbar {
+  position: absolute;
+  /* 左右留白对齐卡片 28px 圆角：原来 14px 时按钮压在圆弧上，看着特别贴边 */
+  top: 12px;
+  left: 26px;
+  right: 26px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  /* 空白区域不拦截卡片本身的点击 */
+  pointer-events: none;
+}
+.group-btn {
+  pointer-events: auto;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: rgba(31, 35, 41, 0.6) !important;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  box-shadow: none;
+}
+.group-btn:hover {
+  background: rgba(255, 255, 255, 0.55);
+}
+.group-btn.is-disabled {
+  color: rgba(31, 35, 41, 0.25) !important;
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+.group-btn__arrow {
+  margin-left: 2px;
+}
+/* 学习模式：卡片顶部居中的「已学习 N 次」 */
 .flash-card-inner {
   flex: 1 1 auto;
-  /* 内层：柔和高光 + 透明，让玻璃透出背景渐变 */
+  /* 内层：柔和高光 + 透明，让玻璃透出背景渐变；
+     圆角与外层保持同一半径（28px），既不露出直角也不产生「双边缘」 */
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.05));
-  border-radius: 26px;
-  padding: 24px 16px 16px;
+  border-radius: 28px;
+  padding: 44px 16px 16px;
   min-height: 0;
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
-  transition: transform 0.3s ease, box-shadow 0.3s ease;
-}
-.flash-card-inner:hover {
-  transform: translateY(-3px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5);
+  box-shadow: none;
 }
 .current-word {
   width: 100%;
@@ -1033,6 +1464,10 @@ defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
   /* 词语内容从上往下显示，并加大内部间距 */
   gap: 16px;
 }
+/* 学习模式：词语区域可点击重播 */
+.current-word.is-clickable { cursor: pointer; }
+.current-word.is-clickable:active { transform: scale(0.985); }
+.current-word { transition: transform 0.12s ease; }
 .current-word.masked { color: #b0b6c0; letter-spacing: 4px; }
 .current-word.mastered .word-text { color: #21b573; }
 .word-text {
@@ -1071,6 +1506,21 @@ defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
 .candy-slider :deep(.el-progress-bar__inner) { overflow: visible !important; }
 /* 个数进度条：置于播放卡片内，靠面板内部 gap 控制间距 */
 .candy-slider--total { margin-top: 0; }
+/* 学习模式：间隔倒计时（橙色文字，总数进度条上方）
+   固定占位高度，倒计时出现/消失时面板不跳动 */
+.study-countdown {
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.study-countdown__text {
+  color: #fff;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
 .candy-slider .prog-bar { width: 100%; }
 .candy-slider .prog-meta {
   display: flex;
@@ -1091,6 +1541,15 @@ defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
   gap: 10px;
   width: 100%;
   margin-top: -16px;
+}
+/* 学习模式：间隔加减与随机/掌握按钮同排，故间隔控件不再占满整行 */
+.master-action--with-interval {
+  gap: 8px;
+  flex-wrap: nowrap;
+}
+.master-action--with-interval .speed--inline {
+  width: auto;
+  gap: 8px;
 }
 .candy-slider .prog-label { font-size: 12px; color: rgba(255, 255, 255, 0.7); font-weight: 500; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.2); }
 .candy-slider .prog-val { font-size: 12px; color: rgba(255, 255, 255, 0.85); font-weight: 500; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.2); }
@@ -1262,10 +1721,31 @@ defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
 .bubble--orange,
 .bubble--purple,
 .bubble--blue,
+.bubble--fav,
 .bubble--master,
 .bubble--nav {
   background: transparent !important;
 }
+/* 收藏按钮：未收藏为琥珀色空心星，收藏后金色实心圆 + 白色实心星 */
+.bubble--fav :deep(.el-icon) { color: #f5a623 !important; }
+.bubble--fav.is-fav::before {
+  background: linear-gradient(180deg, #ffcc4d, #ff9f0a) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 2px 8px rgba(255, 159, 10, 0.4) !important;
+}
+.bubble--fav.is-fav :deep(.el-icon) { color: #fff !important; }
+/* 掌握/间隔行里的收藏、单词本按钮：与 mini 圆钮同尺寸 */
+.master-action .bubble--fav,
+.master-action .bubble--wordbook,
+.speed .bubble--fav { width: 32px; height: 32px; }
+.master-action .bubble--fav::before,
+.master-action .bubble--wordbook::before,
+.speed .bubble--fav::before { width: 30px; height: 30px; }
+.bubble--wordbook :deep(.el-icon) { color: var(--brand) !important; }
+.bubble--wordbook.is-in-wordbook::before {
+  background: linear-gradient(180deg, #7fa3ff, var(--brand)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 2px 8px rgba(59, 108, 255, 0.4) !important;
+}
+.bubble--wordbook.is-in-wordbook :deep(.el-icon) { color: #fff !important; }
 /* 学习模式：掌握按钮（默认绿色对勾） */
 .bubble--master :deep(.el-icon) { color: #21b573 !important; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.1)); }
 /* 已掌握：中间白色实心圆变绿、图标转白，强调“已完成掌握” */
@@ -1358,15 +1838,14 @@ defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
   font-weight: 600;
 }
 
-/* 刘海屏安全区适配 */
-@supports (padding-bottom: env(safe-area-inset-bottom)) {
-  .player-panel { padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
-}
+/* 底部安全区适配（浏览器为 iPhone home indicator，套壳 APK 里为安卓手势条） */
+.player-panel { padding-bottom: calc(18px + var(--sab, 0px)); }
 
 /* ===== 手机端/iPad：高度与间距随屏幕高度自适应 ===== */
 @media (max-width: 1023px) {
-  /* 标题区与单词卡片间距跟随屏幕高度 */
-  .dictation-dialog .el-dialog__body { padding-top: 2vh; }
+  /* 注：.dictation-dialog 的移动端规则在本组件 scoped 内无效
+     （弹窗 append-to-body，el-dialog__body 是 Element Plus 内部节点带不上 scope 属性），
+     该规则已移至 Dictation.vue 的非 scoped 样式块 */
   /* 单词卡片高度跟随屏幕高度（加最高限制，超高屏不被拉得过高） */
   .flash-card { height: 43vh; min-height: 0; max-height: 640px; }
   /* 播放面板高度跟随屏幕高度（加最高限制） */
@@ -1378,6 +1857,45 @@ defineExpose({ load, reset, getPlayedOrder: () => playedOrder.value.slice() })
   .player-panel { gap: 2vh; }
   /* 窄屏按钮间距缩小，避免挤压变形 */
   .bubbles { gap: 14px; flex-wrap: nowrap; }
+}
+
+/* ===== 手机端（窄屏）：单词卡片压缩，把空间让给底部播放控制 ===== */
+@media (max-width: 768px) {
+  .flash-card {
+    height: 36vh;
+    min-height: 0;
+    max-height: 340px;
+  }
+  /* 卡片内边距同步收紧，避免文字贴边；顶部留出悬浮「上一组 / 下一组」的高度 */
+  .flash-card-inner { padding: 40px 14px 12px; }
+  /* 按钮行可能换行成两行，面板不再强撑高度，避免矮屏纵向拥挤 */
+  .player-panel {
+    min-height: 0;
+    gap: 12px;
+    padding: 12px 14px calc(12px + var(--sab, 0px));
+  }
+  /* 窄屏按钮组收紧间距 */
+  .bubbles { gap: 10px; }
+  /* 掌握按钮行：去掉桌面用的负边距，避免盖住上面的「掌握」文字；
+     挤不下时允许换行，不会与进度条重叠 */
+  .master-action {
+    margin-top: 6px;
+    gap: 6px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .master-action--with-interval .speed--inline { gap: 6px; }
+  /* 新增的收藏 / 单词本按钮在手机上放大触摸区 */
+  .master-action .bubble--fav,
+  .master-action .bubble--wordbook {
+    width: 36px;
+    height: 36px;
+  }
+  .master-action .bubble--fav::before,
+  .master-action .bubble--wordbook::before {
+    width: 34px;
+    height: 34px;
+  }
 }
 
 /* ===== 桌面端（min-width 1024px）：左右并排布局（左播放控制，右单词卡），含 iPad 横屏 ===== */

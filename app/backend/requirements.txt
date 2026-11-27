@@ -1,9 +1,13 @@
 fastapi>=0.110,<1.0
 uvicorn[standard]>=0.29,<1.0
-edge-tts>=7.0,<8.0
+# 必须 >=7.3.0：旧版（7.0.x/7.2.x）的 Sec-MS-GEC token 与合成地址已被微软拒绝，
+# 表现为持续 403 Invalid response status。升级需重建镜像（pip 不会因为新版本可用就自动升级）。
+edge-tts>=7.3.0,<8.0
 aiofiles>=23.0,<24.0
 python-multipart>=0.0.9,<0.1.0
 jinja2>=3.1,<4.0
 requests>=2.31,<3.0
 pypinyin>=0.50,<1.0
 cryptography>=42.0,<44.0
+# MQTT 每日学习汇总播报（Home Assistant / Mosquitto）
+paho-mqtt>=2.0,<3.0

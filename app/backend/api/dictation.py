@@ -5,16 +5,21 @@
 """
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 import database
+import logutil
 import time
 import services.dictation_service as svc
 import services.ocr_client as ocr_client
 import services.record_image as record_image
 import services.wecom_notify as wecom_notify
+
+logger = logutil.logger
 
 router = APIRouter(tags=["听写"])
 
@@ -87,6 +92,29 @@ class RenameUnitRequest(BaseModel):
     name: str
 
 
+class RenameGradeRequest(BaseModel):
+    subject: str
+    grade: str
+    name: str
+
+
+class MergeGradeRequest(BaseModel):
+    subject: str
+    from_grade: str
+    to_grade: str
+
+
+class ReorderGradesRequest(BaseModel):
+    subject: str
+    order: list[str]
+
+
+class ReorderUnitsRequest(BaseModel):
+    subject: str
+    grade: str
+    order: list[str]
+
+
 class RecordRequest(BaseModel):
     subject: str
     grade: str
@@ -127,13 +155,11 @@ async def translate_preview(word: str = "", force: bool = True):
     """根据英文词语返回中文翻译（供英语添加时预览 / 单行刷新注释）。
 
     force=True 忽略本地缓存，返回词库最新真实结果（返回什么就是什么）。
+    同步 urllib 网络调用放线程池执行，避免阻塞事件循环卡死全部请求。
     """
     import modules.translate as translator
-    import logging
-    result = translator.en_to_zh(word, force=True)
-    logging.getLogger("SLHub.dictation_service").info(
-        "翻译接口返回 word=%r -> translation=%r", word, result
-    )
+    result = await asyncio.to_thread(translator.en_to_zh, word, force=True)
+    logger.debug("翻译接口返回 word=%r -> translation=%r", word, result)
     return {"translation": result}
 
 
@@ -141,7 +167,7 @@ async def translate_preview(word: str = "", force: bool = True):
 async def phonetic_preview(word: str = "", force: bool = True):
     """根据英文词语返回音标（供英语添加时预览）。"""
     import modules.translate as translator
-    return {"phonetic": translator.en_phonetic(word, force=True)}
+    return {"phonetic": await asyncio.to_thread(translator.en_phonetic, word, force=True)}
 
 
 @router.get("/dictation/definition")
@@ -152,7 +178,7 @@ async def definition_preview(word: str = "", force: bool = True):
     force=True 忽略本地缓存，返回最新真实结果。
     """
     import modules.translate as translator
-    return translator.zh_definition(word, force=True)
+    return await asyncio.to_thread(translator.zh_definition, word, force=True)
 
 
 class RefreshMetaRequest(BaseModel):
@@ -166,6 +192,105 @@ async def refresh_meta_endpoint(payload: RefreshMetaRequest):
     """批量刷新单元内词语的元数据（英语：翻译+音标；中文：拼音）。"""
     words = await svc.refresh_meta(payload.subject, payload.grade, payload.unit)
     return {"ok": True, "count": len(words)}
+
+
+# --------------------------------------------------------------------------- #
+# 单词本：自建词语集合（新建/重命名/删除、加入词语、逐条播放）
+# 注意：这些具体路径必须声明在通用 /dictation/{subject}/{grade}/{unit} 之前，
+# 否则会被通用路由抢先匹配（例如 wordbooks/2/items 被当成 科目/年级/单元）。
+# --------------------------------------------------------------------------- #
+class WordbookNameRequest(BaseModel):
+    name: str
+
+
+class WordbookItemRequest(BaseModel):
+    book_id: int
+    subject: str
+    grade: str
+    unit: str
+    word_id: int
+    word: str = ""
+    pinyin: str = ""
+    phonetic: str = ""
+    translation: str = ""
+    audio: str = ""
+
+
+@router.get("/dictation/wordbooks")
+async def list_wordbooks():
+    return {"status": "ok", "books": database.list_wordbooks()}
+
+
+@router.post("/dictation/wordbooks")
+async def create_wordbook(req: WordbookNameRequest):
+    book_id = database.create_wordbook(req.name)
+    if book_id is None:
+        raise HTTPException(status_code=400, detail="名称不能为空")
+    return {"status": "ok", "id": book_id}
+
+
+@router.get("/dictation/wordbooks/members")
+async def wordbook_members(subject: str, grade: str, unit: str):
+    """某单元已加入任意单词本的词 id，前端一次性同步按钮状态。"""
+    return {
+        "status": "ok",
+        "word_ids": database.wordbook_word_ids_for_unit(subject, grade, unit),
+    }
+
+
+@router.get("/dictation/wordbooks/check")
+async def check_word_in_wordbooks(subject: str, grade: str, unit: str, word_id: int):
+    """某词已加入哪些单词本（单词本按钮同步勾选状态）。"""
+    return {
+        "status": "ok",
+        "book_ids": database.wordbook_ids_for_word(subject, grade, unit, word_id),
+    }
+
+
+@router.post("/dictation/wordbooks/items/add")
+async def add_wordbook_item(req: WordbookItemRequest):
+    added = database.add_wordbook_item(
+        req.book_id, req.subject, req.grade, req.unit, req.word_id,
+        req.word, req.pinyin, req.phonetic, req.translation, req.audio,
+    )
+    return {"status": "ok", "added": added}
+
+
+@router.post("/dictation/wordbooks/items/remove")
+async def remove_wordbook_item(req: WordbookItemRequest):
+    removed = database.remove_wordbook_item(
+        req.book_id, req.subject, req.grade, req.unit, req.word_id
+    )
+    return {"status": "ok", "removed": removed}
+
+
+@router.get("/dictation/wordbooks/{book_id}/items")
+async def list_wordbook_items(book_id: int):
+    items = database.list_wordbook_items(book_id)
+    # 音频 URL 快照失效时按当前词库补正；任何异常都不影响词条本身返回
+    for it in items:
+        try:
+            words = svc.get_words(it["subject"], it["grade"], it["unit"], with_audio=True)
+            hit = next((w for w in words if str(w.get("id")) == str(it["id"])), None)
+            if hit and hit.get("audio"):
+                it["audio"] = hit["audio"]
+        except Exception as exc:
+            logger.warning("wordbook item audio refresh failed: %s", exc)
+    return {"status": "ok", "items": items}
+
+
+@router.put("/dictation/wordbooks/{book_id}")
+async def rename_wordbook(book_id: int, req: WordbookNameRequest):
+    if not database.rename_wordbook(book_id, req.name):
+        raise HTTPException(status_code=404, detail="单词本不存在或名称为空")
+    return {"status": "ok"}
+
+
+@router.delete("/dictation/wordbooks/{book_id}")
+async def delete_wordbook(book_id: int):
+    if not database.delete_wordbook(book_id):
+        raise HTTPException(status_code=404, detail="单词本不存在")
+    return {"status": "ok"}
 
 
 @router.get("/dictation/{subject}/{grade}/{unit}")
@@ -216,6 +341,28 @@ async def get_progress_endpoint(subject: str = "", grade: str = "", unit: str = 
     return {"status": "ok", **svc.get_progress(subject, grade, unit)}
 
 
+class StudyRecordRequest(BaseModel):
+    subject: str
+    grade: str
+    unit: str
+
+
+@router.post("/dictation/study-record")
+async def record_study_endpoint(req: StudyRecordRequest):
+    """学习模式实际播过词语：该单元「已学习次数」+1，返回最新次数。"""
+    subject = _safe_key(req.subject, "subject")
+    grade = _safe_key(req.grade, "grade")
+    unit = _safe_key(req.unit, "unit")
+    times = database.increment_study_times(subject, grade, unit)
+    # 学习模式完成也计入当天词语数（按单元词数），供 MQTT 每日汇总播报
+    try:
+        database.record_daily_study(subject, database.count_unit_words(subject, grade, unit))
+    except Exception as e:  # noqa: BLE001
+        import logging
+        logging.getLogger("SLHub").warning("记录每日学习事件失败(不影响学习记录): %s", e)
+    return {"status": "ok", "studyTimes": times}
+
+
 @router.post("/dictation/progress")
 async def set_progress_endpoint(req: ProgressRequest):
     """更新单元学习进度（check_status / mastered / heard / study_fail），持久化到数据库，跨设备一致。"""
@@ -229,19 +376,23 @@ async def set_progress_endpoint(req: ProgressRequest):
 
 @router.post("/dictation/add")
 async def add_word(req: AddWordRequest):
-    """向单元添加词语。"""
-    words = await svc.add_word(
+    """向单元添加词语（同名单元自动合并）。"""
+    words, merged_unit = await svc.add_word(
         req.subject, req.grade, req.unit,
         req.dict(exclude={"subject", "grade", "unit"}),
     )
-    return {"status": "ok", "words": words}
+    return {"status": "ok", "words": words, "merged_unit": merged_unit}
 
 
 @router.post("/dictation/add-batch")
 async def add_words(req: BatchAddRequest):
-    """向单元批量添加词语（后端自动生成拼音）。"""
-    words = await svc.add_words(req.subject, req.grade, req.unit, req.words)
-    return {"status": "ok", "words": words}
+    """向单元批量添加词语（后端自动生成拼音）。
+
+    若传入的单元名在本年级下已存在，则并入该单元（merged_unit 返回被并入的单元 id），
+    不会产生两个同名卡片。
+    """
+    words, merged_unit = await svc.add_words(req.subject, req.grade, req.unit, req.words)
+    return {"status": "ok", "words": words, "merged_unit": merged_unit}
 
 
 @router.post("/dictation/update")
@@ -284,6 +435,48 @@ async def delete_grade(req: DeleteGradeRequest):
     return {"status": "ok" if ok else "not_found"}
 
 
+@router.post("/dictation/rename-grade")
+async def rename_grade(req: RenameGradeRequest):
+    """修改年级显示名（数据库 grades.name 是唯一真源）。"""
+    _safe_key(req.subject, "subject")
+    _safe_key(req.grade, "grade")
+    name = (req.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="年级名称不能为空")
+    database.set_grade_name(req.subject, req.grade, name)
+    return {"status": "ok"}
+
+
+@router.post("/dictation/reorder-grades")
+async def reorder_grades(req: ReorderGradesRequest):
+    """保存年级顺序（编辑模式下拖动年级 tab 排序）。"""
+    _safe_key(req.subject, "subject")
+    result = await asyncio.to_thread(svc.reorder_grades, req.subject, req.order)
+    return {"status": "ok", **result}
+
+
+@router.post("/dictation/reorder-units")
+async def reorder_units(req: ReorderUnitsRequest):
+    """保存某年级下的单元顺序（编辑模式下拖动卡片排序）。"""
+    _safe_key(req.subject, "subject")
+    _safe_key(req.grade, "grade")
+    result = await asyncio.to_thread(svc.reorder_units, req.subject, req.grade, req.order)
+    return {"status": "ok", **result}
+
+
+@router.post("/dictation/merge-grade")
+async def merge_grade(req: MergeGradeRequest):
+    """把两个同名年级合并成一个（from 年级的单元全部并入 to 年级，from 被删除）。"""
+    _safe_key(req.subject, "subject")
+    from_grade = _safe_key(req.from_grade, "from_grade")
+    to_grade = _safe_key(req.to_grade, "to_grade")
+    try:
+        result = await asyncio.to_thread(svc.merge_grade, req.subject, from_grade, to_grade)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"status": "ok", **result}
+
+
 @router.post("/dictation/rename-unit")
 async def rename_unit(req: RenameUnitRequest):
     """修改单元显示名（JSON 的 name 字段 + 数据库 units.name）。"""
@@ -294,9 +487,57 @@ async def rename_unit(req: RenameUnitRequest):
     return {"status": "ok"}
 
 
+class ExportUnitsRequest(BaseModel):
+    """词库导出：按所选单元导出为一个合并后的 JSON。"""
+    subject: str = "chinese"
+    # [{"grade": "二年级下学期", "unit": "Y0001"}, ...]
+    units: list[dict] = []
+
+
+class ImportUnitsRequest(BaseModel):
+    """词库导入：units 与导出文件结构完全一致（不含菜单/科目）。
+
+    [{"grade": "二年级下学期", "unit": "第五单元",
+      "words": [{"word": "蔚蓝", "pinyin": "wèi lán", "translation": "..."}]}]
+    """
+    subject: str = "chinese"
+    units: list[dict] = []
+
+
+@router.post("/dictation/export")
+async def export_wordbank(req: ExportUnitsRequest):
+    """导出所选单元的词库为纯文本（格式与导入一致，无 JSON 符号）。"""
+    subject = _safe_key(req.subject, "subject")
+    if not req.units:
+        raise HTTPException(status_code=400, detail="请先选择要导出的单元")
+    units = svc.export_wordbank(subject, req.units)
+    if not units:
+        raise HTTPException(status_code=400, detail="所选单元没有可导出的内容")
+    # 直接返回排版好的纯文本，前端原样保存为 .txt
+    return Response(
+        content=svc.dumps_wordbank(units),
+        media_type="text/plain; charset=utf-8",
+    )
+
+
+@router.post("/dictation/import")
+async def import_wordbank(req: ImportUnitsRequest):
+    """导入词库：与导出文件同格式（单元数组），科目取当前菜单（subject）。"""
+    subject = _safe_key(req.subject, "subject")
+    if not req.units:
+        raise HTTPException(status_code=400, detail="导入内容为空")
+    try:
+        return await svc.import_units(subject, req.units)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.post("/dictation/ocr-import")
-async def ocr_import(file: UploadFile = File(...)):
-    """导入图片并调用 VisionHub OCR 识别，返回解析出的词语列表。
+async def ocr_import(file: UploadFile = File(...), subject: str = Form("chinese")):
+    """导入图片并调用 VisionHub OCR 识别，返回解析出的词语行。
+
+    格式与词库导入统一：识别文本若为「词语：拼音/音标：释义」则按三列解析，
+    否则按分隔符切成多个词语。subject 决定第二列语义（chinese=拼音，english=音标）。
 
     仅做「识别+解析」，不自动入库；由前端把结果填充到添加框，用户确认后添加，
     避免误识别直接污染单元数据。
@@ -308,18 +549,40 @@ async def ocr_import(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="文件为空")
     if len(raw) > MAX_OCR_SIZE:
         raise HTTPException(status_code=413, detail="图片过大，请上传 10MB 以内的图片")
+    subj = "english" if str(subject).strip() == "english" else "chinese"
     try:
-        words = await ocr_client.ocr_image_bytes(raw, filename=file.filename or "image.png")
+        result = await ocr_client.ocr_image_bytes(
+            raw, filename=file.filename or "image.png", subject=subj
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
-    return {"status": "ok", "words": words, "count": len(words)}
+    return {
+        "status": "ok",
+        "words": result["words"],
+        "lines": result["lines"],
+        "count": len(result["words"]),
+    }
 
 
 @router.post("/dictation/generate-audio")
 async def generate_audio(req: DeleteWordRequest):
-    """为单元中指定词语生成语音缓存。"""
-    ok = await svc.generate_word_audio(req.subject, req.grade, req.unit, req.id)
-    return {"status": "ok" if ok else "failed"}
+    """为单元中指定词语生成语音缓存。
+
+    同时返回可直接播放的 audio 地址：前端播放时若发现某词还没音频，
+    会先调本接口生成再播放（而不是退回浏览器 TTS——部分安卓 WebView
+    没有语音包，speak() 完全不出声）。
+    """
+    subject = _safe_key(req.subject, "subject")
+    grade = _safe_key(req.grade, "grade")
+    unit = _safe_key(req.unit, "unit")
+    ok = await svc.generate_word_audio(subject, grade, unit, req.id)
+    audio_url = ""
+    if ok:
+        for w in svc.get_words(subject, grade, unit, with_audio=True):
+            if str(w.get("id")) == str(req.id):
+                audio_url = w.get("audio") or ""
+                break
+    return {"status": "ok" if ok else "failed", "audio": audio_url}
 
 
 class RegenerateAudioRequest(BaseModel):
@@ -331,7 +594,10 @@ class RegenerateAudioRequest(BaseModel):
 @router.post("/dictation/regenerate-audio")
 async def regenerate_audio(req: RegenerateAudioRequest):
     """批量重新生成整个单元的语音（更换音色后使用）。"""
-    result = await svc.regenerate_unit_audio(req.subject, req.grade, req.unit)
+    subject = _safe_key(req.subject, "subject")
+    grade = _safe_key(req.grade, "grade")
+    unit = _safe_key(req.unit, "unit")
+    result = await svc.regenerate_unit_audio(subject, grade, unit)
     return {
         "status": "ok",
         "total": result.get("total", 0),
@@ -355,7 +621,7 @@ async def record_dictation(req: RecordRequest):
 @router.post("/dictation/start")
 async def start_dictation(req: StartRequest):
     """开始听写：返回按设置编排好的播放列表（含语音 URL）。"""
-    overrides = req.dict(exclude={"subject", "grade", "unit"})
+    overrides = req.model_dump(exclude={"subject", "grade", "unit"})
     return await svc.start_dictation(req.subject, req.grade, req.unit, overrides)
 
 
@@ -374,9 +640,9 @@ async def save_played_order(req: PlayedOrderRequest):
     因此刷新或意外退出也能恢复已播顺序而不丢数据。
     """
     database.update_dictation_order(req.subject, req.grade, req.unit, req.words)
-    print(
-        f"[played-order] 保存听写记录成功 subject={req.subject} grade={req.grade} "
-        f"unit={req.unit} count={len(req.words)}"
+    logger.debug(
+        "[played-order] 保存听写记录成功 subject=%s grade=%s unit=%s count=%s",
+        req.subject, req.grade, req.unit, len(req.words),
     )
     return {"status": "ok", "count": len(req.words)}
 
@@ -453,9 +719,9 @@ async def save_word_results(req: WordResultsRequest):
     if new_status == 'fail':
         false_ids = [k for k, v in (req.results or {}).items() if not v]
         _clear_mastered_for_wrong(req.subject, req.grade, req.unit, false_ids)
-    print(
-        f"[word-results] 保存逐词结果 subject={req.subject} grade={req.grade} "
-        f"unit={req.unit} count={len(req.results)} check_status={new_status}"
+    logger.debug(
+        "[word-results] 保存逐词结果 subject=%s grade=%s unit=%s count=%s check_status=%s",
+        req.subject, req.grade, req.unit, len(req.results), new_status,
     )
     return {"status": "ok", "check_status": new_status}
 
@@ -464,6 +730,16 @@ class ResetRequest(BaseModel):
     subject: str
     grade: str
     unit: str
+
+
+@router.post("/dictation/clear-study")
+async def clear_study(req: ResetRequest):
+    """学习次数清零（只清计数，不动掌握词语；卡片「清除学习次数」按钮）。"""
+    _safe_key(req.subject, "subject")
+    _safe_key(req.grade, "grade")
+    _safe_key(req.unit, "unit")
+    result = await asyncio.to_thread(svc.clear_study, req.subject, req.grade, req.unit)
+    return result
 
 
 @router.post("/dictation/reset")
@@ -494,11 +770,15 @@ def _format_dictation_time() -> str:
     return "🕐 " + time.strftime("%Y-%m-%d %H:%M", lt) + " " + week
 
 
-def _notify_dictation_image(subject: str, grade: str, unit: str) -> None:
-    """听写图片上传成功后推送企业微信通知（内部使用，调用方需自行 try 包裹）。"""
+def _notify_dictation_image(subject: str, grade: str, unit: str) -> bool:
+    """听写图片上传成功后推送企业微信通知（内部使用，调用方需自行 try 包裹）。
+
+    必须把结果 return 出去：调用方据此返回 notified 字段给前端提示
+    「已推送企业微信通知」。此前没有 return，恒为 None → 前端永远显示未推送。
+    """
     grade_label = database.get_grade_name(subject, grade) if grade else grade
     card_name = database.get_unit_name(subject, grade, unit) if unit else unit
-    wecom_notify.notify_dictation_image(
+    return wecom_notify.notify_dictation_image(
         subject=subject,
         grade=grade,
         unit=unit,
@@ -610,3 +890,61 @@ async def delete_record_image(subject: str, grade: str, unit: str):
     _safe_key(unit, "unit")
     record_image.remove(subject, grade, unit)
     return {"status": "ok"}
+
+
+# --------------------------------------------------------------------------- #
+# 收藏词语：播放器收藏按钮 -> 收藏页逐条展示 / 播放
+# --------------------------------------------------------------------------- #
+class FavoriteRequest(BaseModel):
+    subject: str
+    grade: str
+    unit: str
+    word_id: int
+    word: str = ""
+    pinyin: str = ""
+    phonetic: str = ""
+    translation: str = ""
+    audio: str = ""
+
+
+@router.get("/dictation/favorites")
+async def list_favorites():
+    """获取全部收藏词语（最新收藏在前）。"""
+    items = database.list_favorites()
+    # 收藏时存的 audio 可能只是文件名（如从词语预览加入），按当前词库重算可播放 URL
+    for it in items:
+        try:
+            words = svc.get_words(it["subject"], it["grade"], it["unit"], with_audio=True)
+            hit = next((w for w in words if str(w.get("id")) == str(it["id"])), None)
+            if hit and hit.get("audio"):
+                it["audio"] = hit["audio"]
+        except Exception:
+            pass
+    return {"status": "ok", "items": items}
+
+
+@router.get("/dictation/favorite-ids")
+async def get_favorite_ids(subject: str, grade: str, unit: str):
+    """返回某单元已收藏的词 id 列表，播放器进入时一次性同步收藏状态。"""
+    if not subject or not grade or not unit:
+        raise HTTPException(status_code=400, detail="subject/grade/unit 必填")
+    return {"status": "ok", "ids": database.get_favorite_ids(subject, grade, unit)}
+
+
+@router.post("/dictation/favorite/add")
+async def add_favorite(req: FavoriteRequest):
+    """收藏当前词语（重复收藏幂等）。"""
+    added = database.add_favorite(
+        req.subject, req.grade, req.unit, req.word_id,
+        req.word, req.pinyin, req.phonetic, req.translation, req.audio,
+    )
+    return {"status": "ok", "added": added, "favorite": True}
+
+
+@router.post("/dictation/favorite/remove")
+async def remove_favorite(req: FavoriteRequest):
+    """取消收藏当前词语。"""
+    removed = database.remove_favorite(req.subject, req.grade, req.unit, req.word_id)
+    return {"status": "ok", "removed": removed, "favorite": False}
+
+

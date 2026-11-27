@@ -7,11 +7,12 @@
 #
 # 数据持久化:
 #   - ./app/data  -> /app/data  (词库/听写记录/配置, 必须挂载)
-#   ffmpeg 已内置镜像 (/app/dependencies/ffmpeg), 无需挂载
+#   ffmpeg: 缺了会自动下载到 <项目>/app/dependencies/ffmpeg (源码运行时落在宿主机,
+#   打包时由 Dockerfile 直接 COPY 进 /app/dependencies/ffmpeg), 镜像内已有则不再下载。
 services:
   slhub:
-    # 已发布镜像 (docker hub)
-    image: gldl137/slhub:1.0.1
+    # 已发布镜像 (docker hub)：也可改用 gldl137/slhub:latest 跟随最新版
+    image: gldl137/slhub:1.2
     # 本地构建 (二选一, 注释掉上面 image 行后启用):
     # build:
     #   context: ./app
@@ -24,6 +25,11 @@ services:
       - PORT=1985
       - DATA_DIR=/app/data
       - TZ=Asia/Shanghai
+      # 日志级别：默认 INFO（只打启动配置 / 用户增删改 / 警告错误）；
+      # 排障时改成 DEBUG，可看到逐词翻译、TTS、音频转码、每个 API 请求耗时等细节
+      # - SLHUB_LOG_LEVEL=DEBUG
+      # 每个 HTTP 请求一行的 uvicorn access log：默认已关闭，排障时设为 1 打开
+      # - UVICORN_ACCESS_LOG=1
     volumes:
       - ./app/data:/app/data
     healthcheck:

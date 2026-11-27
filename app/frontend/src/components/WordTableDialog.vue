@@ -6,7 +6,8 @@
     align-center
     append-to-body
     :show-close="false"
-    class="word-table-dialog"
+    class="word-table-dialog glass-dialog"
+    modal-class="glass-overlay"
     @open="onOpen"
     @closed="onClosed"
   >
@@ -24,7 +25,8 @@
         width="460px"
         align-center
         append-to-body
-        class="wt-add-dialog"
+        class="wt-add-dialog glass-dialog"
+        modal-class="glass-overlay-clear"
         @open="onAddOpen"
         @closed="onAddClosed"
       >
@@ -34,9 +36,7 @@
             v-model="addText"
             type="textarea"
             :rows="6"
-            :placeholder="subject === 'english'
-              ? '一行一个单词，或用 空格、逗号 分隔，可一次添加多个，音标与中文意思自动生成'
-              : '一行一个词语，或用 顿号、逗号、空格 分隔，可一次添加多个，拼音自动生成'"
+            :placeholder="addPlaceholder"
             maxlength="500"
             show-word-limit
             @input="onAddInput"
@@ -66,6 +66,45 @@
         </template>
       </el-dialog>
 
+      <!-- 编辑词语弹窗：词语 / 拼音（英语为音标） / 注释 -->
+      <el-dialog
+        v-model="editVisible"
+        title="编辑词语"
+        width="min(420px, 92vw)"
+        align-center
+        append-to-body
+        class="wt-edit-dialog glass-dialog"
+        modal-class="glass-overlay-clear"
+        @closed="editForm.id = null"
+      >
+        <el-form label-position="top" class="wt-edit-form" @submit.prevent>
+          <el-form-item label="词语" required>
+            <el-input v-model="editForm.word" maxlength="60" placeholder="词语 / 单词" />
+          </el-form-item>
+          <el-form-item :label="subject === 'english' ? '音标' : '拼音'">
+            <el-input
+              v-model="editForm.pron"
+              maxlength="80"
+              :placeholder="subject === 'english' ? '如 /ˈæpl/' : '如 píng guǒ'"
+            />
+          </el-form-item>
+          <el-form-item label="注释">
+            <el-input
+              v-model="editForm.translation"
+              type="textarea"
+              :rows="2"
+              maxlength="200"
+              show-word-limit
+              placeholder="注释 / 中文意思"
+            />
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="editVisible = false">取消</el-button>
+          <el-button type="primary" :loading="savingEdit" @click="saveEdit">保存</el-button>
+        </template>
+      </el-dialog>
+
       <!-- 手机端操作菜单弹窗 -->
       <el-dialog
         v-model="menuVisible"
@@ -73,7 +112,8 @@
         width="300px"
         align-center
         append-to-body
-        class="wt-menu-dialog"
+        class="wt-menu-dialog glass-dialog"
+        modal-class="glass-overlay-clear"
       >
         <div class="wt-menu-list">
           <div class="wt-menu-item" @click="handleMenuAction('refreshMeta')">
@@ -83,10 +123,6 @@
           <div class="wt-menu-item" @click="handleMenuAction('regenerateUnitAudio')">
             <el-icon><RefreshRight /></el-icon>
             <span>重新生成音频</span>
-          </div>
-          <div class="wt-menu-item" @click="handleMenuAction('clearDictationTimes')">
-            <el-icon><RefreshLeft /></el-icon>
-            <span>清除听写次数</span>
           </div>
           <div class="wt-menu-item" @click="handleMenuAction('clearMasteredWords')">
             <el-icon><CircleClose /></el-icon>
@@ -99,8 +135,8 @@
         </div>
       </el-dialog>
 
-      <!-- 工具栏 -->
-      <div class="wt-toolbar">
+      <!-- 工具栏（只读预览时不显示） -->
+      <div v-if="!readonly" class="wt-toolbar">
         <!-- 桌面端：全部按钮 -->
         <template v-if="!isNarrow">
           <el-button
@@ -118,16 +154,6 @@
             title="重新生成音频"
             @click="regenerateUnitAudio"
           ><span class="tb-text">重新生成音频</span></el-button>
-          <el-button
-            class="wt-clear-times"
-            size="small"
-            type="danger"
-            plain
-            :icon="RefreshLeft"
-            :loading="clearingTimes"
-            title="清除听写次数"
-            @click="clearDictationTimes"
-          ><span class="tb-text">清除听写次数</span></el-button>
           <el-button
             class="wt-clear-mastered"
             size="small"
@@ -169,8 +195,8 @@
         </template>
       </div>
 
-      <!-- 名称编辑 -->
-      <div class="wt-name-edit">
+      <!-- 名称编辑（只读预览时不显示） -->
+      <div v-if="!readonly" class="wt-name-edit">
         <span class="wt-name-label">名称</span>
         <el-input
           v-model="unitNameEdit"
@@ -224,9 +250,37 @@
             <div class="wt-trans-text">{{ row.translation || '—' }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="120" align="center">
+        <el-table-column v-if="!readonly" label="操作" width="240" align="center">
           <template #default="{ row }">
             <div class="wt-ops">
+              <button
+                type="button"
+                class="wt-fav-btn"
+                :class="{ 'is-fav': isWordFav(row) }"
+                :title="isWordFav(row) ? '取消收藏' : '收藏该词语'"
+                @click="toggleFav(row)"
+              >
+                <el-icon><component :is="isWordFav(row) ? StarFilled : Star" /></el-icon>
+              </button>
+              <button
+                type="button"
+                class="wt-fav-btn wt-wordbook-btn"
+                :class="{ 'is-in-wordbook': isWordInWordbooks(row, wordbookContext) }"
+                title="加入单词本"
+                @click="openWordbookPicker(row)"
+              >
+                <el-icon><Collection /></el-icon>
+              </button>
+              <el-tooltip content="编辑" placement="top">
+                <el-button
+                  class="edit-icon-btn"
+                  type="primary"
+                  text
+                  size="small"
+                  :icon="Edit"
+                  @click="openEdit(row)"
+                />
+              </el-tooltip>
               <el-tooltip :content="subject === 'english' ? '刷新音标' : '刷新拼音'" placement="top">
                 <el-button
                   class="regen-phon-btn"
@@ -262,6 +316,42 @@
             </div>
           </template>
         </el-table-column>
+        <!-- 掌握状态：仅预览显示（已掌握打勾） -->
+        <el-table-column v-if="readonly" label="掌握" width="72" align="center">
+          <template #default="{ row, $index }">
+            <el-icon
+              v-if="isMastered(row, $index)"
+              class="wt-mastered-icon"
+              title="已掌握"
+            >
+              <Select />
+            </el-icon>
+            <span v-else class="wt-mastered-empty">—</span>
+          </template>
+        </el-table-column>
+        <!-- 预览模式：收藏 / 单词本作为最后一列「操作」 -->
+        <el-table-column v-if="readonly" label="操作" width="88" align="center" header-align="center">
+          <template #default="{ row }">
+            <button
+              type="button"
+              class="wt-fav-btn"
+              :class="{ 'is-fav': isWordFav(row) }"
+              :title="isWordFav(row) ? '取消收藏' : '收藏该词语'"
+              @click="toggleFav(row)"
+            >
+              <el-icon><component :is="isWordFav(row) ? StarFilled : Star" /></el-icon>
+            </button>
+            <button
+              type="button"
+              class="wt-fav-btn wt-wordbook-btn"
+              :class="{ 'is-in-wordbook': isWordInWordbooks(row, wordbookContext) }"
+              title="加入单词本"
+              @click="openWordbookPicker(row)"
+            >
+              <el-icon><Collection /></el-icon>
+            </button>
+          </template>
+        </el-table-column>
       </el-table>
       </div>
 
@@ -277,6 +367,24 @@
               :title="row.has_audio ? '点击播放' : (audioLoadingId === row.id ? '正在生成音频…' : '暂无音频，点击重新生成')"
               @click="playAudio(row)"
             >{{ row.word }}</span>
+            <button
+              type="button"
+              class="wt-fav-btn"
+              :class="{ 'is-fav': isWordFav(row) }"
+              :title="isWordFav(row) ? '取消收藏' : '收藏该词语'"
+              @click.stop="toggleFav(row)"
+            >
+              <el-icon><component :is="isWordFav(row) ? StarFilled : Star" /></el-icon>
+            </button>
+            <button
+              type="button"
+              class="wt-fav-btn wt-wordbook-btn"
+              :class="{ 'is-in-wordbook': isWordInWordbooks(row, wordbookContext) }"
+              title="加入单词本"
+              @click.stop="openWordbookPicker(row)"
+            >
+              <el-icon><Collection /></el-icon>
+            </button>
           </div>
           <div class="wt-card__sep" />
           <template v-if="subject === 'english'">
@@ -299,10 +407,18 @@
               <div class="wt-card__content wt-card__trans">{{ row.translation }}</div>
             </div>
           </template>
+          <!-- 卡片底部操作栏：只读预览时不显示 -->
+          <template v-if="!readonly">
           <div class="wt-card__sep" />
           <div class="wt-card__foot">
-            <span class="wt-card__foot-tip">{{ subject === 'english' ? '点击词语播放' : '点击词语朗读' }}</span>
             <span class="wt-card__icons">
+              <el-button
+                class="wt-card__edit"
+                text
+                size="small"
+                :icon="Edit"
+                @click="openEdit(row)"
+              >编辑</el-button>
               <el-button
                 class="wt-card__refresh-phon"
                 text
@@ -328,19 +444,38 @@
               >删除</el-button>
             </span>
           </div>
+          </template>
+          <!-- 已掌握对勾：预览时固定在卡片右下角，与最后一行「注释」同一水平线 -->
+          <span
+            v-if="readonly && isMastered(row, idx)"
+            class="wt-card__mastered"
+            title="已掌握"
+          >
+            <el-icon><Select /></el-icon>
+          </span>
         </div>
       </div>
     </div>
     <audio ref="audioRef" style="display: none" />
   </el-dialog>
+  <WordbookPicker v-model="wordbookPickerOpen" :word="wordbookPickerWord" />
 </template>
 
 <script setup>
 import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, Plus, Refresh, RefreshLeft, RefreshRight, CircleClose, Upload, Switch, Operation } from '@element-plus/icons-vue'
+import { Delete, Edit, Plus, Refresh, RefreshRight, CircleClose, Upload, Switch, Operation, Select, Star, StarFilled, Collection } from '@element-plus/icons-vue'
 import dictationApi from '@/api/dictation'
+import { favoriteIdsFor, syncFavorites, setFavorite } from '@/utils/favorites-store'
+import { isWordInWordbooks, syncWordbookMembers } from '@/utils/wordbook-store'
+import WordbookPicker from './WordbookPicker.vue'
 import { BREAKPOINT_CARD_DIALOG } from '@/utils/breakpoints'
+import {
+  parseWordLines,
+  formatWordLines,
+  mergeWordRows,
+  ocrResultToRows,
+} from '@/utils/wordbank-text'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -348,6 +483,8 @@ const props = defineProps({
   grade: { type: String, default: '' },
   unit: { type: String, default: '' },
   unitName: { type: String, default: '' },
+  // 只读预览：复用同一张表格，隐藏工具栏/名称编辑/操作列（卡片预览按钮使用）
+  readonly: { type: Boolean, default: false },
 })
 const emit = defineEmits(['update:modelValue', 'changed'])
 
@@ -356,7 +493,9 @@ const visible = computed({
   set: (v) => emit('update:modelValue', v),
 })
 
-const title = computed(() => `${props.unitName || props.unit} · 词语管理`)
+const title = computed(
+  () => `${props.unitName || props.unit} · ${props.readonly ? '词语预览' : '词语管理'}`,
+)
 
 const loading = ref(false)
 const refreshing = ref(false)
@@ -365,9 +504,9 @@ const phonLoadingId = ref(null)
 const transLoadingId = ref(null)
 const audioLoadingId = ref(null)
 const regenerating = ref(false)
-const clearingTimes = ref(false)
-const clearingMastered = ref(false)
+
 const clearingOrder = ref(false)
+const clearingMastered = ref(false)
 const menuVisible = ref(false)
 const words = ref([])
 const unitNameEdit = ref('')
@@ -378,6 +517,60 @@ const addDialogVisible = ref(false)
 const addInputRef = ref(null)
 const ocrLoading = ref(false)
 const ocrFileInput = ref(null)
+
+// 编辑单个词语（操作列「编辑」图标 / 卡片「编辑」按钮打开）
+const editVisible = ref(false)
+const savingEdit = ref(false)
+const editForm = ref({ id: null, word: '', pron: '', translation: '' })
+
+function openEdit(row) {
+  editForm.value = {
+    id: row.id,
+    word: row.word || '',
+    pron: (props.subject === 'english' ? row.phonetic : row.pinyin) || '',
+    translation: row.translation || '',
+  }
+  editVisible.value = true
+}
+
+async function saveEdit() {
+  const word = (editForm.value.word || '').trim()
+  if (!word) {
+    ElMessage.warning('词语不能为空')
+    return
+  }
+  const id = editForm.value.id
+  const oldWord = words.value.find((w) => w.id === id)?.word || ''
+  savingEdit.value = true
+  try {
+    const payload = {
+      subject: props.subject,
+      grade: props.grade,
+      unit: props.unit,
+      id,
+      word,
+      translation: editForm.value.translation || '',
+    }
+    if (props.subject === 'english') payload.phonetic = editForm.value.pron || ''
+    else payload.pinyin = editForm.value.pron || ''
+    await dictationApi.updateWord(payload)
+    editVisible.value = false
+    await fetchWords()
+    emit('changed')
+    ElMessage.success('已保存')
+    // 词语文本变了：音频文件名含词语，旧音频已失效，后台静默重新生成
+    if (word !== oldWord) {
+      dictationApi
+        .generateAudio({ subject: props.subject, grade: props.grade, unit: props.unit, id })
+        .then(() => fetchWords())
+        .catch(() => {})
+    }
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '保存失败：' + (e?.message || '请稍后再试'))
+  } finally {
+    savingEdit.value = false
+  }
+}
 
 // 卡片模式判定：纯屏幕宽度断点。
 // ≤834px（手机、iPad 竖屏等窄屏）使用卡片形式 + toolbar 只显图标；
@@ -393,8 +586,22 @@ const isCardMode = computed(() => screenWidth.value > 0 && screenWidth.value <= 
 onMounted(() => {
   window.addEventListener('resize', onResize)
 })
+// 添加完成后的延迟刷新句柄：弹窗关闭/组件卸载时清除，避免多发无用请求
+let refreshTimers = []
+function clearRefreshTimers() {
+  refreshTimers.forEach(clearTimeout)
+  refreshTimers = []
+}
+// 关闭弹窗/卸载组件时的统一清理：停掉试听音频、清延迟刷新、恢复底部导航
+function cleanupOnClose() {
+  try { audioRef.value?.pause() } catch (e) { /* noop */ }
+  clearRefreshTimers()
+  window.dispatchEvent(new CustomEvent('slhub:modal-close'))
+}
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
+  // 组件随路由切换被销毁（弹窗未走 onClosed）时兜底清理
+  cleanupOnClose()
 })
 
 function onAddOpen() {
@@ -415,20 +622,16 @@ async function onOcrFileChange(e) {
   if (!file) return
   ocrLoading.value = true
   try {
-    const res = await dictationApi.ocrImport(file)
-    const words = res.words || []
-    if (!words.length) {
+    const res = await dictationApi.ocrImport(file, props.subject)
+    // 识别结果统一成「词语：拼音/音标：释义」结构化行（与导入格式一致）
+    const rows = ocrResultToRows(res, props.subject)
+    if (!rows.length) {
       ElMessage.warning('未从图片中识别到词语，请手动输入或换一张更清晰的图片')
       return
     }
-    // 与已有输入合并：原有文本按行 + 识别词，去重保序
-    const existing = splitWords(addText.value).map((x) => x.word)
-    const merged = [...existing]
-    for (const w of words) {
-      if (!merged.includes(w)) merged.push(w)
-    }
-    addText.value = merged.join('\n')
-    ElMessage.success(`已识别 ${words.length} 个词语，请确认后点「添加」`)
+    // 与已有输入合并：按词语去重保序，再统一格式回填输入框
+    addText.value = formatWordLines(mergeWordRows(splitWords(addText.value), rows), props.subject)
+    ElMessage.success(`已识别 ${rows.length} 个词语，请确认后点「添加」`)
     onAddInput(addText.value)
   } catch (err) {
     const detail = err?.response?.data?.detail || err?.message || '请确认 OCR 服务可用'
@@ -488,27 +691,31 @@ async function fitColumnsToContent() {
   transColWidth.value = 280
 }
 
-// 词语分隔规则（与添加弹窗 AddWordDialog 一致）：
-// - 换行、顿号、中文逗号、英文逗号 为"词语分隔符"；
-// - 分号 ; ； 不是分隔符；空格保留在词内（如 "the USA"）；
-// - 中英文均支持 "词语：注释" 或 "词语；注释"，注释存入 translation。
-function splitWords(text) {
-  const segments = (text || '')
-    .split(/[\n、，,]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const result = []
-  for (const seg of segments) {
-    const m = seg.match(/^(.+?)[：;；](.+)$/)
-    if (m) {
-      const word = m[1].trim()
-      const translation = m[2].trim()
-      if (word) result.push({ word, translation })
-    } else {
-      result.push({ word: seg })
-    }
+// 添加输入框提示：与「导入词库」格式完全一致（当前单元的年级/名称已固定，无需填写）
+const addPlaceholder = computed(() => {
+  if (props.subject === 'english') {
+    return [
+      '格式与导入一致，一行一个：单词：音标：词性.释义（音标可省略，释义须带词性）',
+      '例：',
+      'apple：/ˈæpl/：n.苹果',
+      'beautiful：/ˈbjuːtɪfl/：adj.美丽的',
+      'run：v.跑；奔跑',
+    ].join('\n')
   }
-  return result
+  return [
+    '格式与导入一致，一行一个：词语：拼音：释义（拼音、释义可省略）',
+    '例：',
+    '蔚蓝：wèi lán：像晴朗天空那样的颜色',
+    '徘徊：pái huái：在一个地方来回地走',
+    '崎岖：山路不平',
+  ].join('\n')
+})
+
+// 词语解析：与「导入词库」及顶部「添加」弹窗共用同一套规则
+// （utils/wordbank-text.js：一行一个「词语：拼音/音标：释义」，拼音/释义可省略）；
+// 没有冒号的行仍支持用顿号/逗号一次输入多个词语；空格保留在词内（如 "the USA"）。
+function splitWords(text) {
+  return parseWordLines(text, props.subject)
 }
 
 // 批量刷新本单元词语的元数据（英语：音标+翻译；中文：拼音）
@@ -591,11 +798,17 @@ async function addWords() {
   }
   adding.value = true
   try {
+    // 按统一格式「词语：拼音/音标：释义」提交三列（留空则由后端生成/补全）
     await dictationApi.addWords({
       subject: props.subject,
       grade: props.grade,
       unit: props.unit,
-      words: list,
+      words: list.map((x) => {
+        const row = { word: x.word, translation: x.translation || '' }
+        if (props.subject === 'english') row.phonetic = x.phonetic || ''
+        else row.pinyin = x.pinyin || ''
+        return row
+      }),
     })
     ElMessage.success(`成功添加 ${list.length} 个词语`)
     addText.value = ''
@@ -604,8 +817,9 @@ async function addWords() {
     await fetchWords()
     emit('changed')
     // 元数据（翻译/音标）与音频均在后台异步补全，稍后多次刷新以展示结果
-    setTimeout(() => fetchWords(), 3000)
-    setTimeout(() => fetchWords(), 6000)
+    // （句柄保存下来，弹窗关闭时取消，避免关掉后仍发请求）
+    refreshTimers.push(setTimeout(() => fetchWords(), 3000))
+    refreshTimers.push(setTimeout(() => fetchWords(), 6000))
   } catch (e) {
     ElMessage.error('添加失败：' + (e?.message || '请稍后再试'))
   } finally {
@@ -615,6 +829,8 @@ async function addWords() {
 
 function playAudio(row) {
   if (!row.audio) {
+    // 只读预览不触发音频生成（避免仅浏览就产生写操作）
+    if (props.readonly) return
     // 无音频（灰色）：立即触发单词语音重新生成，成功后自动播放
     regenAudioOnly(row)
     return
@@ -777,44 +993,20 @@ async function regenerateUnitAudio() {
   }
 }
 
-// 清除本单元听写统计：后端次数归零 + 清空最近听写时间/词列表
-async function clearDictationTimes() {
-  try {
-    await ElMessageBox.confirm(
-      '将清除本单元的听写次数、最近听写时间和最近听写记录，是否继续？',
-      '清除听写次数',
-      { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' }
-    )
-  } catch {
-    return
-  }
-  clearingTimes.value = true
-  try {
-    await dictationApi.resetDictation({
-      subject: props.subject,
-      grade: props.grade,
-      unit: props.unit,
-    })
-    ElMessage.success('已清除听写次数')
-    emit('changed')
-  } catch (e) {
-    ElMessage.error('清除失败：' + (e?.message || '请稍后再试'))
-  } finally {
-    clearingTimes.value = false
-  }
-}
-
-// 清除本单元的"已掌握"标记（后端数据库），并通知卡片实时刷新
+// 清除本单元的「已掌握」标记（mastered）。
+// 与卡片上的「清除学习次数」是两个独立功能：这里不动学习次数，
+// 清空后重新「全部掌握」会按规则再记一次学习次数。
 async function clearMasteredWords() {
   try {
     await ElMessageBox.confirm(
-      '将清除本单元所有词语的「已掌握」标记，是否继续？',
+      '将清除本单元所有词语的「已掌握」标记（学习次数不清零），是否继续？',
       '清除掌握词语',
-      { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' }
+      { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
     )
   } catch {
     return
   }
+  clearingMastered.value = true
   try {
     await dictationApi.setProgress({
       subject: props.subject,
@@ -822,10 +1014,15 @@ async function clearMasteredWords() {
       unit: props.unit,
       mastered: [],
     })
-  } catch {}
-  // 通知卡片（UnitCard 已监听该事件）实时刷新"已学习"按钮状态
-  window.dispatchEvent(new CustomEvent('slhub:mastered-changed', { detail: {} }))
-  ElMessage.success('已清除掌握词语')
+    // 通知卡片（UnitCard 已监听该事件）实时刷新"已学习"按钮状态
+    window.dispatchEvent(new CustomEvent('slhub:mastered-changed', { detail: {} }))
+    ElMessage.success('已清除掌握词语')
+    emit('changed')
+  } catch (e) {
+    ElMessage.error('清除失败：' + (e?.message || '请稍后再试'))
+  } finally {
+    clearingMastered.value = false
+  }
 }
 
 // 重置本单元状态：清空听写记录、检查状态、已学习标记，恢复初始"听写""学习"
@@ -875,7 +1072,6 @@ function handleMenuAction(cmd) {
   switch (cmd) {
     case 'refreshMeta': refreshMeta(); break
     case 'regenerateUnitAudio': regenerateUnitAudio(); break
-    case 'clearDictationTimes': clearDictationTimes(); break
     case 'clearMasteredWords': clearMasteredWords(); break
     case 'clearDictationOrder': clearDictationOrder(); break
   }
@@ -931,9 +1127,96 @@ async function saveUnitName() {
   }
 }
 
+// 已掌握词语集合（来自后端学习进度，跨设备一致）；预览模式用于「掌握」列打勾
+const masteredIds = ref(new Set())
+// 学习界面写入的 mastered 是「词表下标」（DictationBoard 用 _origIdx 记录）。
+// 若集合里出现 ≥ 词数的值，说明是老版本按词 id 存的，退化为按 id 判断；
+// 两种体系不能同时认（下标 3 与词 id 3 是两回事，混用会误打勾）。
+const masteredMax = computed(() => {
+  let m = -1
+  for (const v of masteredIds.value) if (v > m) m = v
+  return m
+})
+function isMastered(row, index) {
+  const set = masteredIds.value
+  // 词语还没加载完时不打勾，避免用错误的参照系造成整列闪烁
+  if (!set || !set.size || !words.value.length) return false
+  if (masteredMax.value < words.value.length) return set.has(Number(index))
+  const id = Number(row?.id)
+  return Number.isFinite(id) && set.has(id)
+}
+async function fetchMastered() {
+  if (!props.readonly) return
+  try {
+    const res = await dictationApi.getProgress(props.subject, props.grade, props.unit)
+    let list = res?.mastered
+    if (typeof list === 'string') {
+      try {
+        list = JSON.parse(list || '[]')
+      } catch {
+        list = []
+      }
+    }
+    masteredIds.value = new Set((Array.isArray(list) ? list : []).map((x) => Number(x)))
+  } catch {
+    masteredIds.value = new Set()
+  }
+}
+
+// 收藏 / 单词本：与播放器、批改表格、收藏页共享状态
+const favoriteIds = computed(() => favoriteIdsFor(props.subject, props.grade, props.unit))
+const wordbookContext = computed(() => ({
+  subject: props.subject,
+  grade: props.grade,
+  unit: props.unit,
+}))
+function isWordFav(row) {
+  return row?.id != null && favoriteIds.value.has(Number(row.id))
+}
+function wordPayload(row) {
+  return {
+    subject: props.subject,
+    grade: props.grade,
+    unit: props.unit,
+    id: row.id,
+    word: row.word || '',
+    pinyin: row.pinyin || '',
+    phonetic: row.phonetic || '',
+    translation: row.translation || '',
+    audio: row.audio || '',
+  }
+}
+async function toggleFav(row) {
+  if (row?.id == null) return
+  const was = isWordFav(row)
+  const key = Number(row.id)
+  const set = favoriteIds.value
+  if (was) set.delete(key)
+  else set.add(key)
+  try {
+    await setFavorite(wordPayload(row), !was)
+    ElMessage.success(was ? '已取消收藏' : '已收藏，可在「收藏」页面查看')
+  } catch (e) {
+    if (was) set.add(key)
+    else set.delete(key)
+    ElMessage.error('收藏操作失败，请重试')
+  }
+}
+
+const wordbookPickerOpen = ref(false)
+const wordbookPickerWord = ref(null)
+function openWordbookPicker(row) {
+  if (!row || row.id == null) return
+  wordbookPickerWord.value = wordPayload(row)
+  wordbookPickerOpen.value = true
+}
+
 function onOpen() {
   unitNameEdit.value = props.unitName || ''
   fetchWords()
+  fetchMastered()
+  syncFavorites(props.subject, props.grade, props.unit)
+  syncWordbookMembers(props.subject, props.grade, props.unit)
   window.dispatchEvent(new CustomEvent('slhub:modal-open'))
 }
 function onClosed() {
@@ -941,7 +1224,7 @@ function onClosed() {
   addPreview.value = ''
   words.value = []
   clearTimeout(previewTimer)
-  window.dispatchEvent(new CustomEvent('slhub:modal-close'))
+  cleanupOnClose()
 }
 function handleClose() {
   visible.value = false
@@ -950,6 +1233,28 @@ function handleClose() {
 
 <style scoped>
 /* 组件内元素样式（slot 内容带 scoped 标记，scoped 生效） */
+/* 预览「掌握」列：已掌握打勾（绿），未掌握显示破折号 */
+.wt-mastered-icon {
+  color: #10b981;
+  font-size: 18px;
+  vertical-align: middle;
+}
+.wt-mastered-empty {
+  color: #c0c4cc;
+}
+/* 手机端卡片：已掌握对勾固定在卡片右下角（与最后一行「注释」同一水平线），
+   不再挤在标题行右侧 */
+.wt-card__mastered {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: inline-flex;
+  align-items: center;
+  color: #10b981;
+  font-size: 18px;
+  line-height: 1;
+  pointer-events: none;
+}
 .wt-dialog-header {
   display: flex;
   align-items: center;
@@ -1185,14 +1490,24 @@ function handleClose() {
 }
 .regen-phon-btn,
 .regen-trans-btn,
-.del-icon-btn {
+.del-icon-btn,
+.edit-icon-btn {
   font-size: 15px;
   padding: 2px;
 }
 .regen-phon-btn :deep(.el-icon),
 .regen-trans-btn :deep(.el-icon),
-.del-icon-btn :deep(.el-icon) {
+.del-icon-btn :deep(.el-icon),
+.edit-icon-btn :deep(.el-icon) {
   font-size: 16px;
+}
+/* 编辑弹窗表单：字段间距收紧一点，手机端更好看 */
+.wt-edit-form :deep(.el-form-item) {
+  margin-bottom: 14px;
+}
+.wt-edit-form :deep(.el-form-item__label) {
+  padding-bottom: 4px;
+  font-size: 13px;
 }
 /* ===== 卡片列表 ===== */
 /* 卡片列表空态提示 */
@@ -1203,6 +1518,14 @@ function handleClose() {
   padding: 24px 0;
 }
 /* 基础磨砂样式见全局 .glass-card（theme.css）；此处仅追加特有规则 */
+/* 为右下角的「已掌握」对勾提供定位参照 */
+.wt-card {
+  position: relative;
+}
+/* 最后一行（注释 / 拼音）右侧留出对勾位置，避免长文本压到图标下面 */
+.wt-card__row:last-of-type .wt-card__content {
+  padding-right: 24px;
+}
 .wt-card:nth-child(even) {
   border-left-color: #00b96b;
 }
@@ -1257,21 +1580,17 @@ function handleClose() {
 .wt-card__foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 10px;
   margin-top: 4px;
 }
-.wt-card__foot-tip {
-  font-size: 12px;
-  color: #909399;
-  flex: 1 1 auto;
-  min-width: 0;
-}
 .wt-card__icons {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .wt-card__foot .el-button {
   margin: 0;
@@ -1344,58 +1663,16 @@ function handleClose() {
 
 <!-- 弹窗全局样式：el-dialog append-to-body 挂到 body，scoped 无法命中 -->
 <style>
-/* 弹窗背景与首页（home-glass）一致：彩色光斑 + 渐变，透出后卡片磨砂才看得出效果 */
-.word-table-dialog {
-  background:
-    radial-gradient(circle at 14% 24%, rgba(120, 110, 255, 0.42), transparent 46%),
-    radial-gradient(circle at 86% 30%, rgba(255, 130, 200, 0.34), transparent 48%),
-    radial-gradient(circle at 28% 86%, rgba(90, 200, 255, 0.32), transparent 50%),
-    radial-gradient(circle at 72% 68%, rgba(255, 200, 120, 0.24), transparent 50%),
-    /* 底层渐变跟随首页当前背景色，不写死 */
-    linear-gradient(135deg, var(--bg-a, #8e9cf6) 0%, var(--bg-b, #a9c8ff) 50%, var(--bg-c, #e3b8f0) 100%) !important;
+/* 外观走全局 .glass-dialog + .el-overlay.glass-overlay（styles/theme.css），
+   与首页 body.home-glass 同一套做法：渐变铺在视口级遮罩层上，弹窗本体半透明磨砂。
+   这里不再给弹窗自己画实色渐变——否则内容区以下的「底部」永远是一块不透明的色带。
+   注意：主弹窗用 modal-class="glass-overlay"（铺背景），
+   叠在它上面的添加 / 编辑 / 更多操作弹窗用 glass-overlay-clear（遮罩透明，不重复铺背景）。 */
+.word-table-dialog,
+.wt-menu-dialog,
+.wt-add-dialog,
+.wt-edit-dialog {
   border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(31, 41, 55, 0.25);
-}
-.word-table-dialog .el-dialog__body {
-  background: transparent;
-}
-/* 遮罩层透明，露出底层页面渐变 */
-.word-table-dialog .el-overlay {
-  background: transparent !important;
-}
-/* 更多操作弹窗：与首页一致的渐变背景（跟随 --bg-a/b/c 变量变化） */
-.wt-menu-dialog {
-  background:
-    radial-gradient(circle at 14% 24%, rgba(120, 110, 255, 0.42), transparent 46%),
-    radial-gradient(circle at 86% 30%, rgba(255, 130, 200, 0.34), transparent 48%),
-    radial-gradient(circle at 28% 86%, rgba(90, 200, 255, 0.32), transparent 50%),
-    radial-gradient(circle at 72% 68%, rgba(255, 200, 120, 0.24), transparent 50%),
-    linear-gradient(135deg, var(--bg-a, #8e9cf6) 0%, var(--bg-b, #a9c8ff) 50%, var(--bg-c, #e3b8f0) 100%) !important;
-  border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(31, 41, 55, 0.25);
-}
-.wt-menu-dialog .el-dialog__body {
-  background: transparent;
-}
-.wt-menu-dialog .el-overlay {
-  background: transparent !important;
-}
-/* 添加子弹窗：与主弹窗一致的渐变背景（跟随 --bg-a/b/c 变量变化） */
-.wt-add-dialog {
-  background:
-    radial-gradient(circle at 14% 24%, rgba(120, 110, 255, 0.42), transparent 46%),
-    radial-gradient(circle at 86% 30%, rgba(255, 130, 200, 0.34), transparent 48%),
-    radial-gradient(circle at 28% 86%, rgba(90, 200, 255, 0.32), transparent 50%),
-    radial-gradient(circle at 72% 68%, rgba(255, 200, 120, 0.24), transparent 50%),
-    linear-gradient(135deg, var(--bg-a, #8e9cf6) 0%, var(--bg-b, #a9c8ff) 50%, var(--bg-c, #e3b8f0) 100%) !important;
-  border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(31, 41, 55, 0.25);
-}
-.wt-add-dialog .el-dialog__body {
-  background: transparent;
-}
-.wt-add-dialog .el-overlay {
-  background: transparent !important;
 }
 @media (max-width: 834px) {
   /* 手机端：编辑弹窗全屏显示，占满整个视口 */
@@ -1408,13 +1685,16 @@ function handleClose() {
     margin: 0 !important;
     width: 100vw !important;
     max-width: 100vw !important;
-    height: 100dvh !important;
-    max-height: 100dvh !important;
+    /* 不再用 100vh/100dvh 写死高度：WebView 里 dvh 可能小于实际可视高度，
+       底部会露出一条与弹窗背景不同的浅色带（手机手势条区域看起来不透明）。
+       改由 top/bottom 拉伸铺满 WebView，渐变背景才能一直铺到手势条下面。 */
+    height: auto !important;
+    max-height: none !important;
     border-radius: 0 !important;
     display: flex;
     flex-direction: column;
-    padding-top: env(safe-area-inset-top, 0);
-    padding-bottom: env(safe-area-inset-bottom, 0);
+    padding-top: var(--sat, 0px);
+    padding-bottom: var(--sab, 0px);
   }
   .word-table-dialog .el-dialog__header {
     padding: 14px 16px 8px;
@@ -1425,7 +1705,8 @@ function handleClose() {
   .word-table-dialog .el-dialog__body {
     flex: 1 1 auto;
     min-height: 0;
-    padding: 12px 0 env(safe-area-inset-bottom, 0);
+    /* 底部安全区已由弹窗自身 padding-bottom 处理，这里不再重复留白（否则会多出一条空带） */
+    padding: 12px 0;
     overflow-y: auto;
   }
   .word-table-dialog .el-dialog__footer {
@@ -1452,13 +1733,15 @@ function handleClose() {
     margin: 0 !important;
     width: 100vw !important;
     max-width: 100vw !important;
+    height: 75vh !important;
     height: 75dvh !important;
+    max-height: 75vh !important;
     max-height: 75dvh !important;
     border-radius: 16px 16px 0 0 !important;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    padding-bottom: env(safe-area-inset-bottom, 0);
+    padding-bottom: var(--sab, 0px);
     animation: wt-add-slide-up 0.28s ease-out;
   }
   @keyframes wt-add-slide-up {
@@ -1496,6 +1779,76 @@ function handleClose() {
     min-height: 38vh !important;
     font-size: 16px;
     line-height: 1.6;
+  }
+}
+/* 词语表格 / 卡片里的收藏、单词本按钮（弹窗 teleport 到 body，需全局） */
+.word-table-dialog .wt-fav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.5);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  backdrop-filter: blur(10px) saturate(160%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 8px rgba(80, 70, 160, 0.16);
+  color: #8e8e93;
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.word-table-dialog .wt-fav-btn:hover {
+  transform: scale(1.08);
+}
+.word-table-dialog .wt-fav-btn.is-fav {
+  background: var(--brand, #3b6cff);
+  border-color: var(--brand, #3b6cff);
+  color: #fff;
+}
+.word-table-dialog .wt-fav-btn .el-icon {
+  font-size: 15px;
+}
+.word-table-dialog .wt-wordbook-btn {
+  margin-left: 4px;
+  color: var(--brand, #3b6cff);
+}
+.word-table-dialog .wt-wordbook-btn.is-in-wordbook {
+  background: var(--brand, #3b6cff);
+  border-color: var(--brand, #3b6cff);
+  color: #fff;
+}
+.word-table-dialog .wt-card__head .wt-fav-btn {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+.word-table-dialog .wt-card__head .wt-wordbook-btn {
+  margin-left: 0;
+}
+@media (max-width: 834px) {
+  /* 手机卡片头：词语单独一行，收藏 / 单词本按钮换到第二行并放大触摸区 */
+  .word-table-dialog .wt-card__head {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .word-table-dialog .wt-card__head::before {
+    content: '';
+    flex-basis: 100%;
+    height: 0;
+    order: 3;
+  }
+  .word-table-dialog .wt-card__head .wt-fav-btn {
+    order: 4;
+    margin-left: auto;
+    width: 32px;
+    height: 32px;
+  }
+  .word-table-dialog .wt-card__head .wt-wordbook-btn {
+    order: 5;
+    margin-left: 8px;
+    width: 32px;
+    height: 32px;
   }
 }
 </style>

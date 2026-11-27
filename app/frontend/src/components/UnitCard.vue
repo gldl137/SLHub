@@ -1,36 +1,60 @@
 <template>
-  <div class="unit-card" ref="rootEl" :class="{ 'card-active': opsActive }" @click="toggleOps">
+  <div
+    class="unit-card"
+    :class="{ 'is-editing': editing, 'is-selected': selected }"
+  >
+    <!-- 编辑模式：拖动排序手柄（左上角）。
+         只有按在手柄上才开始拖动，卡片其余区域不参与拖动也不参与多选；
+         手柄 touch-action: none，触屏按住拖动时不会被页面滚动抢走手势 -->
+    <span
+      v-if="editing"
+      class="drag-handle"
+      title="拖动排序"
+      @pointerdown="onHandlePointerDown"
+    >
+      <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+        <circle cx="7" cy="5" r="1.5" fill="currentColor" />
+        <circle cx="13" cy="5" r="1.5" fill="currentColor" />
+        <circle cx="7" cy="10" r="1.5" fill="currentColor" />
+        <circle cx="13" cy="10" r="1.5" fill="currentColor" />
+        <circle cx="7" cy="15" r="1.5" fill="currentColor" />
+        <circle cx="13" cy="15" r="1.5" fill="currentColor" />
+      </svg>
+    </span>
+
     <div class="card-ops">
-      <el-button
-        class="op-btn edit-op"
-        type="primary"
-        :icon="Edit"
-        circle
-        plain
-        title="编辑"
-        @click.stop="emit('edit')"
-      />
-      <el-button
-        class="op-btn del-btn"
-        type="danger"
-        :icon="Delete"
-        circle
-        plain
-        title="删除"
-        @click.stop="emit('delete')"
-      />
-      <el-button
-        class="op-btn order-op"
-        type="info"
-        :icon="List"
-        circle
-        plain
-        title="听写批改"
-        @click.stop="emit('order')"
+      <!-- 听写批改 / 词语预览：常驻右上角（编辑模式下多选勾选框占据同位置，这里隐藏避免重叠） -->
+      <template v-if="!editing">
+        <el-button
+          class="op-btn order-op"
+          type="info"
+          :icon="List"
+          circle
+          plain
+          title="听写批改"
+          @click.stop="emit('order')"
+        />
+        <el-button
+          class="op-btn preview-op"
+          type="info"
+          :icon="View"
+          circle
+          plain
+          title="预览词语"
+          @click.stop="emit('preview')"
+        />
+      </template>
+      <!-- 编辑模式：右上角勾选框——多选的唯一入口（点卡片其余位置不改变选中） -->
+      <el-checkbox
+        v-else
+        class="card-check"
+        :model-value="selected"
+        @click.stop
+        @change="emit('toggle-select')"
       />
     </div>
+    <!-- 卡片顶部只留单元名：科目 / 年级 那行不再显示（subtitle 仍给听写弹窗标题用） -->
     <div class="card-top">
-      <div class="module">{{ subtitle }}</div>
       <h3 class="title">{{ title }}</h3>
     </div>
 
@@ -39,37 +63,62 @@
         <span v-if="!count">暂无词语</span>
         <span v-else>音频 {{ audioCount }} / {{ count }}</span>
       </span>
-      <span class="listen-count-center">已听写 {{ listenCount }} 次</span>
+      <span class="count-right">
+        <!-- 编辑模式：统计文字的位置换成清除按钮（清除学习次数 = 清除掌握词语 + 次数归零） -->
+        <template v-if="editing">
+          <el-button class="stat-btn stat-btn--study" size="small" @click.stop="emit('clear-study')">
+            清除学习次数
+          </el-button>
+          <el-button class="stat-btn stat-btn--listen" size="small" @click.stop="emit('clear-listen')">
+            清除听写次数
+          </el-button>
+        </template>
+        <template v-else>
+          <span class="study-count">已学习 {{ studyCount }} 次</span>
+          <span class="listen-count-center">已听写 {{ listenCount }} 次</span>
+        </template>
+      </span>
     </div>
 
     <div class="actions">
-      <el-button
-        class="study-btn"
-        :class="studyBtnClass"
-        :type="studyBtnType"
-        :icon="studyBtnIcon"
-        :disabled="!count"
-        @click.stop="emit('study')"
-      >
-        {{ studyBtnText }}
-      </el-button>
-      <el-button
-        class="listen-btn"
-        :class="listenBtnClass"
-        :type="listenBtnType"
-        :icon="listenBtnIcon"
-        :disabled="!count"
-        @click.stop="emit('listen')"
-      >
-        {{ listenBtnText }}
-    </el-button>
+      <!-- 编辑模式：「编辑 / 删除」直接替换「学习 / 听写」的位置（不新起一行） -->
+      <template v-if="editing">
+        <el-button class="edit-op-btn" :icon="Edit" @click.stop="emit('edit')">
+          编辑
+        </el-button>
+        <el-button class="delete-op-btn" :icon="Delete" @click.stop="emit('delete')">
+          删除
+        </el-button>
+      </template>
+      <template v-else>
+        <el-button
+          class="study-btn"
+          :class="studyBtnClass"
+          :type="studyBtnType"
+          :icon="studyBtnIcon"
+          :disabled="!count"
+          @click.stop="emit('study')"
+        >
+          {{ studyBtnText }}
+        </el-button>
+        <el-button
+          class="listen-btn"
+          :class="listenBtnClass"
+          :type="listenBtnType"
+          :icon="listenBtnIcon"
+          :disabled="!count"
+          @click.stop="emit('listen')"
+        >
+          {{ listenBtnText }}
+        </el-button>
+      </template>
     </div>
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { VideoPlay, Edit, Delete, Reading, Select, List, RefreshRight, RefreshLeft, Clock, Warning } from '@element-plus/icons-vue'
+import { VideoPlay, Edit, Delete, Reading, Select, List, View, RefreshRight, RefreshLeft, Clock, Warning } from '@element-plus/icons-vue'
 
 const props = defineProps({
   title: { type: String, required: true },
@@ -77,11 +126,30 @@ const props = defineProps({
   count: { type: Number, default: 0 },
   audioCount: { type: Number, default: 0 },
   listenCount: { type: Number, default: 0 },
+  // 已学习次数（口径：该单元词语全部掌握算一次，存后端，跨设备一致）
+  studyCount: { type: Number, default: 0 },
   subject: { type: String, default: '' },
   grade: { type: [String, Number], default: '' },
   unit: { type: String, default: '' },
+  // 编辑模式：卡片底部出现「编辑 / 删除」，右上角显示多选勾选框
+  editing: { type: Boolean, default: false },
+  selected: { type: Boolean, default: false },
 })
-const emit = defineEmits(['listen', 'study', 'edit', 'delete', 'order'])
+const emit = defineEmits([
+  'listen',
+  'study',
+  'edit',
+  'delete',
+  'order',
+  'preview',
+  'toggle-select',
+  'clear-study',
+  'clear-listen',
+  // 只在拖动排序手柄上按下时触发（父组件据此启动拖动）
+  'drag-start',
+  // 听写判定状态变化（'' / 'pass' / 'fail'），父组件据此把「合格」卡片排到后面
+  'check-status',
+])
 
 // 已掌握数量：与学习弹窗（DictationBoard）共用后端数据库（dictation_stats 表），
 // 跨设备一致，不再依赖浏览器 localStorage
@@ -121,18 +189,14 @@ watch(
   () => [props.subject, props.grade, props.unit, props.count],
   () => loadMasteredCount(),
 )
-// 点击卡片切换编辑/删除图标显隐（替代 hover 显示）
-const opsActive = ref(false)
-const rootEl = ref(null)
-function toggleOps() {
-  opsActive.value = !opsActive.value
-}
-// 点击卡片外部时自动隐藏图标
-function onDocClick(e) {
-  if (!opsActive.value) return
-  if (rootEl.value && !rootEl.value.contains(e.target)) {
-    opsActive.value = false
-  }
+// 拖动排序手柄按下：只有这里能把拖动事件交给父组件。
+// 卡片本体不再绑 click/pointerdown —— 否则「点卡片任意处选中」会和「按住拖动」抢手势，
+// 拖动怎么也起不来。多选只走右上角勾选框。
+function onHandlePointerDown(ev) {
+  if (!props.editing) return
+  // 防止手柄上的按下冒泡出去被其它组件当成点击
+  ev.stopPropagation()
+  emit('drag-start', ev)
 }
 // 学习弹窗内点"已掌握"时，立即刷新本卡片"已学习"状态（无需关闭弹窗/刷新页面）。
 // 若事件携带"当前界面(plan)全部掌握"(planAllMastered)且匹配本卡片，说明本次重学
@@ -164,9 +228,16 @@ async function loadCheckStatus() {
   if (!props.subject || !props.grade || !props.unit) return
   try {
     const res = await dictationApi.getCheckStatus(props.subject, props.grade, props.unit)
-    checkStatus.value = res?.check_status || ''
+    const next = res?.check_status || ''
+    const changed = next !== checkStatus.value
+    checkStatus.value = next
+    // 把状态同步给父组件（卡片列表据此把「合格」的卡片排到后面），值变了才通知
+    if (changed) emit('check-status', next)
   } catch {
+    // 请求失败也要把「已不是合格」告诉父组件，否则父组件仍按旧的 pass 把卡片排在后面
+    const changed = checkStatus.value !== ''
     checkStatus.value = ''
+    if (changed) emit('check-status', '')
   }
 }
 onMounted(loadCheckStatus)
@@ -174,12 +245,10 @@ watch(() => [props.subject, props.grade, props.unit], loadCheckStatus)
 
 // 统一注册/移除所有全局事件监听，避免卡片反复挂载卸载导致监听器累积泄漏
 onMounted(() => {
-  document.addEventListener('click', onDocClick)
   window.addEventListener('slhub:mastered-changed', onMasteredChanged)
   window.addEventListener('slhub:check-changed', onCheckChanged)
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('click', onDocClick)
   window.removeEventListener('slhub:mastered-changed', onMasteredChanged)
   window.removeEventListener('slhub:check-changed', onCheckChanged)
 })
@@ -263,6 +332,9 @@ const listenBtnIcon = computed(() => {
     0 10px 30px rgba(80, 70, 160, 0.18),
     0 4px 12px rgba(120, 110, 255, 0.10);
   transition: transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.16s ease;
+  /* 拖动排序时避免浏览器选中卡片文字 */
+  -webkit-user-select: none;
+  user-select: none;
 }
 .card-ops {
   position: absolute;
@@ -289,21 +361,96 @@ const listenBtnIcon = computed(() => {
 .op-btn.el-button.is-circle:hover {
   background: rgba(255, 255, 255, 0.62);
 }
-/* 保留类型色（编辑蓝/删除红/记录灰）的图标色 */
-.op-btn.edit-op.el-button { color: #3b6cff; }
-.op-btn.del-btn.el-button { color: #ef4444; }
+/* 保留类型色（记录灰）的图标色 */
 .op-btn.order-op.el-button { color: #6b7280; }
-/* 编辑/删除默认隐藏，点击卡片展开后显示；听写记录常显 */
-.edit-op,
-.del-btn {
-  opacity: 0;
-  visibility: hidden;
-  transition: opacity 0.18s ease, visibility 0.18s ease;
+
+/* ===== 编辑模式 ===== */
+/* 卡片本体不再整体可点（多选只走右上角勾选框、拖动只走左上角手柄） */
+.unit-card.is-editing {
+  cursor: default;
 }
-.unit-card.card-active .edit-op,
-.unit-card.card-active .del-btn {
-  opacity: 1;
-  visibility: visible;
+/* 多选勾选框：与右上角圆形按钮同尺寸（32×32）、同圆角、同玻璃底 */
+.card-check {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 4px 10px rgba(80, 70, 160, 0.18);
+}
+.card-check :deep(.el-checkbox__label) {
+  display: none;
+}
+/* 选中态：蓝色描边 + 轻微上浮 */
+.unit-card.is-selected {
+  border-color: rgba(59, 108, 255, 0.85);
+  background: rgba(255, 255, 255, 0.7);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 1),
+    0 0 0 2px rgba(59, 108, 255, 0.35),
+    0 16px 34px rgba(59, 108, 255, 0.22);
+}
+/* 编辑模式：「编辑 / 删除」占位与「学习 / 听写」完全一致（同一行、等宽、同厚度） */
+.edit-op-btn,
+.delete-op-btn {
+  flex: 1;
+  height: 32px;
+  margin-left: 0 !important;
+  padding: 0 12px;
+  border-radius: 14px;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  border: none;
+  transition: transform 0.06s ease, box-shadow 0.06s ease, filter 0.15s ease;
+}
+/* 编辑：中性玻璃白，弱化存在感 */
+.edit-op-btn {
+  color: #3a3f4a;
+  background: rgba(255, 255, 255, 0.72);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.9),
+    0 4px 0 rgba(150, 158, 175, 0.55),
+    0 8px 12px rgba(80, 70, 160, 0.16);
+}
+.edit-op-btn:hover {
+  color: #1f2329;
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 1),
+    0 4px 0 rgba(150, 158, 175, 0.6),
+    0 8px 12px rgba(80, 70, 160, 0.2);
+}
+.edit-op-btn:active {
+  transform: translateY(3px);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.8),
+    0 1px 0 rgba(150, 158, 175, 0.55),
+    0 3px 6px rgba(80, 70, 160, 0.16);
+}
+/* 删除：红色 3D，突出危险操作 */
+.delete-op-btn {
+  color: #fff;
+  background: linear-gradient(180deg, #f87171 0%, #ef4444 100%);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.5),
+    0 4px 0 #b91c1c,
+    0 8px 12px rgba(185, 28, 28, 0.3);
+}
+.delete-op-btn:hover {
+  color: #fff;
+  filter: brightness(1.07);
+}
+.delete-op-btn:active {
+  transform: translateY(3px);
+  box-shadow:
+    inset 0 2px 2px rgba(255, 255, 255, 0.4),
+    0 1px 0 #b91c1c,
+    0 3px 6px rgba(185, 28, 28, 0.3);
 }
 .unit-card:hover {
   transform: translateY(-6px) scale(1.015);
@@ -315,19 +462,50 @@ const listenBtnIcon = computed(() => {
     0 6px 16px rgba(120, 110, 255, 0.16);
 }
 .card-top {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  column-gap: 10px;
-  row-gap: 2px;
+  display: flex;
   align-items: center;
   margin-bottom: 14px;
-  padding-right: 8px;
+  /* 右上角有两个圆形操作按钮（听写批改 + 预览，32px + 8px 间距 + 12px 边距），
+     标题让出这段空间，避免长标题被按钮压住 */
+  padding-right: 88px;
 }
-.card-top .module {
-  grid-column: 1 / -1;
+/* 编辑模式右上角只有一个勾选框，留白收回；左上角让出拖动排序手柄（同为 32px） */
+.unit-card.is-editing .card-top {
+  padding-right: 44px;
+  padding-left: 44px;
+}
+
+/* 编辑模式：拖动排序手柄（左上角，尺寸/圆角/底色与右上角勾选框完全一致） */
+.drag-handle {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  color: #6b7280;
+  background: rgba(255, 255, 255, 0.45);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 4px 10px rgba(80, 70, 160, 0.18);
+  cursor: grab;
+  /* 触屏按住手柄拖动时不滚动页面 */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* 手柄内的图标不单独接收指针事件，pointerdown 的 target 恒为手柄本身 */
+.drag-handle svg {
+  pointer-events: none;
+}
+.drag-handle:active {
+  cursor: grabbing;
+  background: rgba(255, 255, 255, 0.62);
 }
 .card-top .title {
-  grid-column: 1;
   min-width: 0;
 }
 .card-progress {
@@ -346,11 +524,6 @@ const listenBtnIcon = computed(() => {
   white-space: nowrap;
   text-align: left;
 }
-.module {
-  font-size: 12px;
-  color: var(--text-secondary);
-  margin-bottom: 2px;
-}
 .title {
   margin: 0;
   flex: 1;
@@ -362,11 +535,64 @@ const listenBtnIcon = computed(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* 右侧计数组：已听写 N 次 · 已学习 N 次（并排显示） */
+.card-progress .count-right {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
 .card-progress .listen-count-center {
   text-align: right;
   font-size: 13px;
   font-weight: 400;
   color: var(--text-secondary, #909399);
+}
+.card-progress .study-count {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-secondary, #909399);
+  white-space: nowrap;
+}
+/* 编辑模式：统计文字换成「清除学习次数 / 清除听写次数」小按钮 */
+.card-progress {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+.card-progress .count-right {
+  align-items: center;
+  flex-wrap: wrap;
+}
+.stat-btn {
+  height: 24px;
+  padding: 0 8px;
+  margin-left: 0 !important;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.72);
+}
+/* 学习相关：蓝色（与页面主色一致） */
+.stat-btn--study {
+  color: #3a8ee6;
+  border: 1px solid rgba(58, 142, 230, 0.4);
+}
+.stat-btn--study:hover,
+.stat-btn--study:focus {
+  color: #2b7bd1;
+  background: #fff;
+  border-color: rgba(43, 123, 209, 0.7);
+}
+/* 听写相关：红色（清除听写记录） */
+.stat-btn--listen {
+  color: #e05252;
+  border: 1px solid rgba(224, 82, 82, 0.4);
+}
+.stat-btn--listen:hover,
+.stat-btn--listen:focus {
+  color: #c0392b;
+  background: #fff;
+  border-color: rgba(192, 57, 43, 0.7);
 }
 .actions {
   display: flex;

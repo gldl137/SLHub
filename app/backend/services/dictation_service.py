@@ -1,6 +1,8 @@
 """听写业务服务：单元管理、词语增删改、听写编排、设置读写。
 
-数据持久化使用 JSON 文件（backend/data 下），预留切换到 SQLite 的接口。
+持久化：词语/单元/统计全部在 SQLite（database.sqlite）里；data/dictation 目录
+只用来存放音频文件（文件名含词 id，静态 URL 为 /audio-static/...）。
+历史版本遗留的单元 JSON 会在启动时自动迁移进数据库（见 migrate_json_units_to_db）。
 所有路径与参数均来自 config，避免业务代码硬编码。
 """
 from __future__ import annotations
@@ -10,9 +12,9 @@ import os
 import random
 import asyncio
 import tempfile
-import threading
 import shutil
 from pathlib import Path
+from urllib.parse import quote
 
 from pypinyin import pinyin as _pypinyin
 
@@ -22,15 +24,28 @@ import modules.tts as tts
 import modules.translate as translator
 from logutil import logger
 
-# 全局写入锁：避免后台异步任务（元数据补全、音频生成回写）与请求线程
-# 同时写同一个单元 JSON 文件造成内容互相覆盖或写出半截文件。
-_JSON_WRITE_LOCK = {}  # 按文件路径加锁，避免全局串行影响不同单元
 
-
-# per-unit 异步锁：保证「读取 JSON -> 修改 -> 写回」这一整段不会被其他协程
+# per-unit 异步锁：保证「读库 -> 修改 -> 写库」这一整段不会被其他协程
 # （请求线程或后台补全任务）穿插。asyncio.Lock 在同一事件循环内串行化，
 # 正好覆盖 add_words 与 _complete_words 等后台任务交错写回导致丢词的问题。
 _UNIT_ASYNC_LOCKS: dict[str, asyncio.Lock] = {}
+
+# 后台任务强引用集合：asyncio.create_task 的返回值若无人持有，
+# 可能被 GC 中途回收，导致音频生成/元数据补全静默中断
+_BG_TASKS: set = set()
+
+
+def _spawn_bg(coro) -> None:
+    """创建后台任务并持有强引用，结束时自动移除；异常记录到日志。"""
+    task = asyncio.create_task(coro)
+
+    def _done(t: asyncio.Task) -> None:
+        _BG_TASKS.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            logger.error("后台任务异常: %s", t.exception())
+
+    task.add_done_callback(_done)
+    _BG_TASKS.add(task)
 
 
 def _unit_lock(subject: str, grade: str, unit: str) -> asyncio.Lock:
@@ -123,24 +138,18 @@ def _is_new_style_unit(unit: str) -> bool:
 def _next_unit_key(subject: str, grade: str) -> str:
     """为某 subject/grade 生成下一个单元 key（Y/E + 递增序号）。
 
-    每个单元是一个子目录（如 Y0001/），目录名即单元 id，
-    单元 JSON 位于 Y0001/Y0001.json，因此需要遍历 base 下的子目录名。
+    单元 id 现在由数据库 units 表维护（Y0001 / E0001），这里取该年级下
+    已有单元 id 的最大序号 +1。
     """
     prefix = _UNIT_PREFIX.get(subject, "U")
-    base = config.SUBJECT_DATA_DIR[subject] / grade
     max_seq = 0
-    if base.exists():
-        for fn in os.listdir(base):
-            # 只取子目录名作为单元 id（兼容旧平铺 .json 写法）
-            full = base / fn
-            if full.is_dir():
-                stem = fn
-            elif fn.endswith(".json"):
-                stem = fn[:-5]
-            else:
-                continue
+    try:
+        for unit_id in database.list_unit_ids(subject, grade):
+            stem = str(unit_id)
             if len(stem) > 1 and stem[0] == prefix and stem[1:].isdigit():
                 max_seq = max(max_seq, int(stem[1:]))
+    except Exception as exc:
+        logger.warning("读取单元序号失败 %s/%s: %s", subject, grade, exc)
     return f"{prefix}{max_seq + 1:04d}"
 
 
@@ -168,19 +177,25 @@ def _resolve_unit_path(subject: str, grade: str, unit: str) -> Path:
 
 
 def unit_path(subject: str, grade: str, unit: str) -> Path:
-    """返回某单元词库 JSON 文件路径。
+    """返回某单元「历史 JSON 文件」路径（词语已改存数据库）。
 
-    兼容新旧文件名：优先按 unit key 精确解析，找不到时按新格式拼装。
+    现在只用它定位单元目录（音频存放位置）以及历史数据迁移；
+    返回值所在目录即该单元的音频目录（见 _audio_dir）。
     """
     return _resolve_unit_path(subject, grade, unit)
 
 
 def ensure_dirs() -> None:
-    """确保科目数据目录存在，并自动把平铺 JSON 单元目录化。"""
+    """确保数据目录存在，并把历史单元 JSON 目录化后导入数据库。
+
+    词语现在存在 SQLite（words 表），data/dictation 下的目录只用来放音频；
+    这里做两件事：旧平铺 JSON -> 单元目录；单元 JSON -> 数据库（成功后改名留档）。
+    """
     for d in config.SUBJECT_DATA_DIR.values():
         d.mkdir(parents=True, exist_ok=True)
     config.PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
     _migrate_json_to_dirs()
+    migrate_json_units_to_db()
 
 
 def _migrate_legacy_units() -> None:
@@ -252,19 +267,89 @@ def _migrate_json_to_dirs() -> None:
                 try:
                     new_dir.mkdir(parents=True, exist_ok=True)
                     if isinstance(data, list):
-                        _save(new_path, data, name=name)
+                        _write_json_file(new_path, {"name": name, "words": data})
                     elif isinstance(data, dict):
                         data.setdefault("name", name)
-                        _save(new_path, data)
+                        _write_json_file(new_path, data)
                     if new_path.exists() and old_path.resolve() != new_path.resolve():
                         old_path.unlink(missing_ok=True)
                     try:
                         database.set_unit_name(subject, grade, unit_key, name)
                     except Exception:
                         pass
-                    logger.info("目录化单元 %s/%s/%s -> %s/", subject, grade, stem, unit_key)
+                    logger.debug("目录化单元 %s/%s/%s -> %s/", subject, grade, stem, unit_key)
                 except Exception as exc:
                     logger.error("目录化单元失败 %s/%s/%s: %s", subject, grade, stem, exc)
+
+
+def migrate_json_units_to_db() -> None:
+    """把磁盘上遗留的单元 JSON 一次性导入数据库（词语主体存储已改为 SQLite）。
+
+    扫描 {subject}/{grade}/{unit}/{unit}.json（以及旧平铺 {subject}/{grade}/{unit}.json）：
+      - units 表登记单元与显示名；
+      - words 表写入词语（保留原 id 与顺序，音频文件名沿用 id 前缀，故无需改名）；
+      - 成功后把 JSON 改名为 {unit}.json.migrated 留档，避免重复导入；
+      - 音频文件原地不动（静态 URL /audio-static/... 保持不变）。
+    整个过程幂等：已迁移过的单元不会二次写入。
+    """
+    for subject, base in config.SUBJECT_DATA_DIR.items():
+        if not base.exists():
+            continue
+        try:
+            grades = sorted(p.name for p in base.iterdir() if p.is_dir())
+        except OSError as exc:
+            logger.error("扫描数据目录失败 %s: %s", subject, exc)
+            continue
+        for grade in grades:
+            grade_dir = base / grade
+            try:
+                children = sorted(grade_dir.iterdir())
+            except OSError as exc:
+                logger.error("扫描年级目录失败 %s/%s: %s", subject, grade, exc)
+                continue
+            for child in children:
+                if child.is_dir():
+                    json_path = child / f"{child.name}.json"
+                    unit_key = child.name
+                elif child.suffix == ".json":
+                    json_path = child
+                    unit_key = child.stem
+                else:
+                    continue
+                if not json_path.exists():
+                    continue
+                try:
+                    data = _load(json_path)
+                except Exception as exc:
+                    logger.error("读取单元 JSON 失败 %s: %s", json_path, exc)
+                    continue
+                if isinstance(data, list):
+                    words, name = data, unit_key
+                elif isinstance(data, dict):
+                    words, name = data.get("words") or [], (data.get("name") or unit_key)
+                else:
+                    words, name = [], unit_key
+
+                words = [w for w in words if isinstance(w, dict) and str(w.get("word") or "").strip()]
+                try:
+                    database.ensure_unit_row(subject, grade, unit_key)
+                    if name and name != unit_key:
+                        database.set_unit_name(subject, grade, unit_key, name)
+                    if words and not database.count_unit_words(subject, grade, unit_key):
+                        database.replace_unit_words(subject, grade, unit_key, words)
+                    if isinstance(data, dict) and data.get("check_status"):
+                        database.set_unit_progress(
+                            subject, grade, unit_key, check_status=str(data.get("check_status"))
+                        )
+                    # 留档：改名为 .json.migrated，之后不再被扫描
+                    migrated = json_path.with_name(json_path.name + ".migrated")
+                    if not migrated.exists():
+                        json_path.replace(migrated)
+                    logger.debug(
+                        "单元已导入数据库 %s/%s/%s: %d 个词语", subject, grade, unit_key, len(words)
+                    )
+                except Exception as exc:
+                    logger.error("导入单元到数据库失败 %s/%s/%s: %s", subject, grade, unit_key, exc)
 
 
 # 注：早期版本曾把音频放在 data/temp/audio 下，现已统一与单元 JSON 同目录存放，
@@ -275,105 +360,112 @@ def _migrate_json_to_dirs() -> None:
 # 单元管理
 # --------------------------------------------------------------------------- #
 def _load_unit_name(subject: str, grade: str, unit: str) -> str:
-    """读取单元显示名：优先 JSON 内 name 字段，回退数据库，最后回退到 unit key。"""
-    path = unit_path(subject, grade, unit)
-    if path.exists():
-        try:
-            data = _load(path)
-            if isinstance(data, dict) and data.get("name"):
-                return data["name"]
-        except Exception:
-            pass
+    """读取单元显示名（数据库 units.name 是唯一真源，缺失时回退到 unit key）。"""
     try:
-        db_name = database.get_unit_name(subject, grade, unit)
-        if db_name and db_name != unit:
-            return db_name
-    except Exception:
-        pass
+        name = database.get_unit_name(subject, grade, unit)
+        if name:
+            return name
+    except Exception as exc:
+        logger.warning("读取单元名失败 %s/%s/%s: %s", subject, grade, unit, exc)
     return unit
 
 
-def list_units() -> dict:
-    """返回所有科目的年级与单元结构（显示名、听写次数来自数据库）。"""
-    result: dict = {}
-    # 待清理的空年级目录：(subject, grade, grade_dir)，遍历结束后再删
-    empty_grade_dirs = []
-    for subject in config.SUBJECT_DATA_DIR:
-        grades = []
-        subj_dir = config.SUBJECT_DATA_DIR[subject]
-        if subj_dir.exists():
-            for grade_dir in sorted(subj_dir.iterdir()):
-                if not grade_dir.is_dir():
-                    continue
-                grade = grade_dir.name
-                grade_name = database.get_grade_name(subject, grade)
-                units = []
-                grade_count = 0
-                # 单元既可能是：新结构目录 {unit}/{unit}.json，也可能是旧平铺 .json 文件
-                seen_units = set()
-                # 1) 新结构：grade 下的单元目录
-                for unit_dir in sorted(grade_dir.iterdir()):
-                    if not unit_dir.is_dir():
-                        continue
-                    json_file = unit_dir / f"{unit_dir.name}.json"
-                    if not json_file.exists():
-                        continue
-                    unit = unit_dir.name
-                    seen_units.add(unit)
-                    unit_name = _load_unit_name(subject, grade, unit)
-                    words = get_words(subject, grade, unit, with_audio=True)
-                    cnt = len(words)
-                    grade_count += cnt
-                    units.append({
-                        "id": unit,
-                        "name": unit_name,
-                        "count": cnt,
-                        "audioCount": sum(1 for w in words if w.get("audio")),
-                        "listenCount": database.get_dictation_times(subject, grade, unit),
-                        "lastDictationTime": database.get_dictation_last_time(subject, grade, unit),
-                        "lastDictationWords": database.get_dictation_words(subject, grade, unit),
-                    })
-                # 2) 兼容旧平铺结构：grade 下直接的 .json 文件（非目录）
-                for f in sorted(grade_dir.glob("*.json")):
-                    unit = f.stem
-                    if unit in seen_units:
-                        continue
-                    unit_name = _load_unit_name(subject, grade, unit)
-                    words = get_words(subject, grade, unit, with_audio=True)
-                    cnt = len(words)
-                    grade_count += cnt
-                    units.append({
-                        "id": unit,
-                        "name": unit_name,
-                        "count": cnt,
-                        "audioCount": sum(1 for w in words if w.get("audio")),
-                        "listenCount": database.get_dictation_times(subject, grade, unit),
-                        "lastDictationTime": database.get_dictation_last_time(subject, grade, unit),
-                        "lastDictationWords": database.get_dictation_words(subject, grade, unit),
-                    })
-                # 该年级下没有任何单元（空文件夹）时，记录待清理的空年级目录，
-                # 待本年级遍历结束后再统一删除（避免在 iterdir 迭代中修改目录树）
-                if not units:
-                    empty_grade_dirs.append((subject, grade, grade_dir))
-                    continue
-                grades.append({
-                    "id": grade,
-                    "name": grade_name,
-                    "units": units,
-                    "count": grade_count,
-                })
-        result[subject] = grades
-    # 统一清理空年级目录（遍历结束后再删，规避迭代中删除的跨平台风险）
-    for subject, grade, grade_dir in empty_grade_dirs:
+def _parse_words_json(raw) -> list:
+    """把数据库里存的「最近听写词 id」JSON 文本还原成列表（容错）。"""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return raw
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def _audio_count_map(subject: str) -> dict:
+    """一次算出某科目每个单元「实际存在音频文件」的词数，key=(grade, unit)。
+
+    不能直接看 words.audio_file 列：听写开始时后台批量生成的音频只落文件、
+    不写该列，历史迁移数据也可能为空，导致卡片一直显示「音频 0 / N」。
+    判定与播放/URL 生成用的 _audio_file_path 完全一致。
+    取数一次查全科目词语（而非逐单元查库），只有文件 stat 是逐词的。
+    """
+    counts: dict = {}
+    try:
+        rows = database.list_words_brief(subject)
+    except Exception as exc:
+        logger.warning("统计音频数量失败 %s: %s", subject, exc)
+        return counts
+    for row in rows:
+        key = (str(row.get("grade_id") or ""), str(row.get("unit_id") or ""))
+        probe = {
+            "id": row.get("word_id"),
+            "word": row.get("word") or "",
+            "audio": row.get("audio_file") or "",
+        }
         try:
-            shutil.rmtree(grade_dir)
-            try:
-                database.delete_grade_name(subject, grade)
-            except Exception:
-                pass
-            logger.info("已自动删除空年级目录: %s/%s", subject, grade)
+            if _audio_file_path(subject, key[0], key[1], probe).exists():
+                counts[key] = counts.get(key, 0) + 1
+        except Exception:
+            continue
+    return counts
+
+
+def list_units() -> dict:
+    """返回所有科目的年级与单元结构（全部来自数据库，一次查询取词数与听写统计）。"""
+    result: dict = {}
+    for subject in config.SUBJECT_DATA_DIR:
+        try:
+            unit_rows = database.list_units_with_stats(subject)
         except Exception as exc:
-            logger.warning("删除空年级目录失败 %s/%s: %s", subject, grade, exc)
+            logger.error("读取单元列表失败 %s: %s", subject, exc)
+            unit_rows = []
+
+        # 每个单元的音频数量一次性算好（避免逐单元查库 + 逐词 stat 的 N+1）
+        audio_map = _audio_count_map(subject)
+
+        grouped: dict[str, list] = {}
+        for row in unit_rows:
+            grouped.setdefault(str(row.get("grade_id") or ""), []).append(row)
+
+        grades = []
+        try:
+            grade_ids = database.list_grade_ids(subject)
+        except Exception as exc:
+            logger.error("读取年级列表失败 %s: %s", subject, exc)
+            grade_ids = sorted(grouped.keys())
+
+        for grade in grade_ids:
+            units = []
+            grade_count = 0
+            for row in grouped.get(grade, []):
+                cnt = int(row.get("word_count") or 0)
+                grade_count += cnt
+                unit_id = str(row.get("unit_id") or "")
+                units.append({
+                    "id": row.get("unit_id"),
+                    "name": row.get("name") or row.get("unit_id"),
+                    "count": cnt,
+                    # 音频数以磁盘实际文件为准（后台生成/听写时生成的音频不写 audio_file 列）
+                    "audioCount": audio_map.get((grade, unit_id), 0),
+                    "listenCount": int(row.get("times") or 0),
+                    "studyCount": int(row.get("study_times") or 0),
+                    "lastDictationTime": row.get("last_time"),
+                    "lastDictationWords": _parse_words_json(row.get("words")),
+                    # 听写判定状态：'' 未判定 / 'pass' 合格 / 'fail' 重听
+                    # 前端据此把「合格」的卡片排到列表后面
+                    "checkStatus": row.get("check_status") or "",
+                })
+            if not units:
+                continue
+            grades.append({
+                "id": grade,
+                "name": database.get_grade_name(subject, grade),
+                "units": units,
+                "count": grade_count,
+            })
+        result[subject] = grades
     return result
 
 
@@ -405,7 +497,7 @@ def _audio_filename(word_obj: dict | str) -> str:
 
 
 def _audio_dir(subject: str, grade: str, unit: str) -> Path:  # noqa: D401
-    """返回某单元音频的存放目录（与 {unit}.json 同级）。
+    """返回某单元音频的存放目录（{subject}/{grade}/{unit}/）。
 
     所有音频都必须落在该单元目录内，绝不允许越界到其他单元/年级，
     否则会出现跨卡片音频重复或误删。
@@ -438,26 +530,37 @@ def _audio_file_path(subject: str, grade: str, unit: str, word: dict | str) -> P
 
 
 def _audio_url(subject: str, grade: str, unit: str, word: dict | str) -> str:
-    """返回某个词语音频的可访问 URL（/audio-static/{subject}/{rel}）。"""
+    """返回某个词语音频的可访问 URL（/audio-static/{subject}/{rel}）。
+
+    目录落盘规则：grade 用原始值、unit 用 _safe_name（见 _resolve_unit_path）；
+    URL 段必须与磁盘目录一一对应，故按同样规则拼接并逐段 quote
+    （此前 grade 侧做了 _safe_name 而目录用原始值，含空格/特殊字符的年级会 404）。
+    """
     fname = _audio_filename(word)
-    rel = f"{_safe_name(grade)}/{_safe_name(unit)}/{fname}"
+    rel = f"{quote(str(grade), safe='')}/{quote(_safe_name(unit), safe='')}/{quote(fname, safe='')}"
     return f"{config.AUDIO_URL_PREFIX}/{subject}/{rel}"
 
 
 def get_words(subject: str, grade: str, unit: str, with_audio: bool = False) -> list:
-    """读取某单元的词语列表。
+    """读取某单元的词语列表（来自数据库 words 表，按显示顺序）。
 
-    with_audio=True 时，为每个词语附加 has_audio 字段（是否已有语音缓存）。
+    audio 字段：有音频时为文件名（如 1_绿毯.opus），没有则不返回该字段。
+    with_audio=True 时，再额外附加 has_audio 与可直接播放的 audio URL。
     """
-    path = unit_path(subject, grade, unit)
-    if not path.exists():
-        return []
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    # 兼容两种结构：旧版纯 list，新版 {"name":..., "words":[...]}
-    if isinstance(raw, dict):
-        words = raw.get("words", [])
-    else:
-        words = raw
+    rows = database.get_unit_words(subject, grade, unit)
+    words: list = []
+    for row in rows:
+        item = {"id": row.get("id"), "word": row.get("word") or ""}
+        if subject == "chinese":
+            item["pinyin"] = row.get("pinyin") or ""
+        else:
+            item["phonetic"] = row.get("phonetic") or ""
+        item["translation"] = row.get("translation") or ""
+        audio_file = (row.get("audio_file") or "").strip()
+        if audio_file:
+            item["audio"] = audio_file
+        words.append(item)
+
     if with_audio:
         for w in words:
             if not isinstance(w, dict):
@@ -465,9 +568,10 @@ def get_words(subject: str, grade: str, unit: str, with_audio: bool = False) -> 
             # 直接用受隔离校验的完整路径判定，确保与写入位置完全一致
             p = _audio_file_path(subject, grade, unit, w)
             exists = p.exists()
-            rel = f"{_safe_name(grade)}/{_safe_name(unit)}/{p.name}"
             w["has_audio"] = exists
-            w["audio"] = f"{config.AUDIO_URL_PREFIX}/{subject}/{rel}" if exists else ""
+            # 统一走 _audio_url：URL 段必须与磁盘目录规则一致（grade 用原始值、逐段 quote）。
+            # 此前这里单独拼成 _safe_name(grade)，年级名含空格/特殊字符时会 404。
+            w["audio"] = _audio_url(subject, grade, unit, w) if exists else ""
     return words
 
 
@@ -482,7 +586,8 @@ def get_check_status(subject: str, grade: str, unit: str) -> str:
     """读取单元的检查状态（合格/待检/重听）—— 来自数据库，跨设备一致。"""
     try:
         return database.get_unit_progress(subject, grade, unit).get("check_status", "") or ""
-    except Exception:
+    except Exception as exc:
+        logger.warning("读取检查状态失败 %s/%s/%s: %s", subject, grade, unit, exc)
         return ""
 
 
@@ -504,8 +609,9 @@ def get_progress(subject: str, grade: str, unit: str) -> dict:
     """读取单元完整学习进度（check_status / mastered / heard），来自数据库。"""
     try:
         return database.get_unit_progress(subject, grade, unit)
-    except Exception:
-        return {"check_status": "", "mastered": [], "heard": [], "study_fail": ""}
+    except Exception as exc:
+        logger.warning("读取学习进度失败 %s/%s/%s: %s", subject, grade, unit, exc)
+        return {"check_status": "", "mastered": [], "heard": [], "study_fail": "", "study_times": 0}
 
 
 def set_progress(
@@ -525,7 +631,13 @@ def set_progress(
         )
     except Exception as exc:
         logger.warning("set_progress 失败: %s", exc)
-        return {"check_status": check_status or "", "mastered": mastered or [], "heard": heard or [], "study_fail": study_fail or ""}
+        return {
+            "check_status": check_status or "",
+            "mastered": mastered or [],
+            "heard": heard or [],
+            "study_fail": study_fail or "",
+            "study_times": 0,
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -546,9 +658,9 @@ async def refresh_meta(subject: str, grade: str, unit: str) -> list:
         path = unit_path(subject, grade, unit)
         words = get_words(subject, grade, unit)
         if not words:
-            logger.info("刷新元数据跳过：单元为空 %s/%s/%s", subject, grade, unit)
+            logger.debug("刷新元数据跳过：单元为空 %s/%s/%s", subject, grade, unit)
             return words
-        logger.info("开始刷新元数据：%s/%s/%s，共 %d 个词语", subject, grade, unit, len(words))
+        logger.debug("开始刷新元数据：%s/%s/%s，共 %d 个词语", subject, grade, unit, len(words))
         for w in words:
             if subject == "english":
                 tr = translator.en_to_zh(w.get("word", ""), force=True)
@@ -562,94 +674,85 @@ async def refresh_meta(subject: str, grade: str, unit: str) -> list:
                 # 中文：同时补全注释（无 AI 时占位空字符串）
                 w["translation"] = (translator.zh_definition(w.get("word", ""), force=True) or {}).get("definition", "") or ""
         _save(path, words)
-        logger.info("刷新元数据完成：%s/%s/%s", subject, grade, unit)
+        logger.debug("刷新元数据完成：%s/%s/%s", subject, grade, unit)
         return words
-
-
-def _ordered_word(w: dict) -> dict:
-    """规整词语字段顺序：id → word → 音标(pinyin/phonetic) → 中文意思(translation)。
-
-    英语：词语, 音标, 中文意思；中文：词语, 拼音, 中文意思。其余字段保持原样追加在后面。
-    """
-    order = ["id", "word", "pinyin", "phonetic", "translation"]
-    out: dict = {}
-    # 按固定顺序放入存在的字段（含空字符串/None，确保音标始终排在中文意思之前）
-    for key in order:
-        if key in w:
-            out[key] = w[key]
-    # 补齐其余字段
-    for k, v in w.items():
-        if k not in out:
-            out[k] = v
-    return out
 
 
 def _load(path: Path) -> list | dict:
     """读取单元 JSON 文件，返回原始结构（dict 或 list）。
 
+    仅用于历史数据迁移（迁移进数据库后文件会改名为 .json.migrated）。
     兼容两种结构：新结构 {"name":..., "words":[...]} 与旧结构纯 list。
-    读取失败抛出异常，由调用方决定如何处理（不一致时通常静默回退）。
     """
     import json as _json
     text = Path(path).read_text(encoding="utf-8")
     return _json.loads(text)
 
 
-def _save(path: Path, words: list, name: str | None = None, check_status: str | None = None) -> None:
-    """将单元词语写入 JSON 文件。
+def _unit_coords_from_path(path: Path) -> tuple[str, str, str]:
+    """从单元 JSON 路径反解 (subject, grade, unit)。
 
-    文件结构统一为：{"name": <备注/名称>, "words": [...], "check_status": <合格状态>}。
-    name 缺省时尝试从现有文件读取（保留原 name），仍无则留空。
-    check_status 缺省时尝试从现有文件读取（保留原检查状态），仍无则空字符串。
+    兼容两种历史布局：
+      {subject}/{grade}/{unit}/{unit}.json（单元目录结构）
+      {subject}/{grade}/{unit}.json（旧平铺结构）
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    words = [_ordered_word(w) for w in words]
-    if name is None and path.exists():
+    p = Path(path).resolve()
+    for subject, base in config.SUBJECT_DATA_DIR.items():
         try:
-            old = _load(path)
-            if isinstance(old, dict):
-                name = old.get("name")
-        except Exception:
-            pass
-    if check_status is None and path.exists():
-        try:
-            old = _load(path)
-            if isinstance(old, dict):
-                check_status = old.get("check_status", "")
-        except Exception:
-            pass
-    payload = {"name": name or "", "words": words, "check_status": check_status or ""}
-    data = json.dumps(payload, ensure_ascii=False, indent=2)
-    # 同一文件的写入串行化，避免并发覆盖
-    lock = _JSON_WRITE_LOCK.setdefault(str(path), threading.Lock())
-    with lock:
-        # 先写临时文件，再原子替换，杜绝写出半截 JSON
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+            rel = p.relative_to(Path(base).resolve())
+        except ValueError:
+            continue
+        parts = rel.parts
+        if len(parts) >= 3:
+            return subject, parts[-3], parts[-2]
+        if len(parts) == 2:
+            return subject, parts[0], Path(parts[1]).stem
+    raise ValueError(f"无法识别的单元路径：{path}")
 
 
-async def add_word(subject: str, grade: str, unit: str, payload: dict) -> list:
-    """向单元追加一个词语，立即返回；元数据补全与音频生成在后台异步完成。"""
-    logger.info("添加词语 %s/%s/%s: %s", subject, grade, unit, payload.get("word"))
-    # 单元 key 解析：已是新格式(Y/E+序号)则复用，否则生成新序号并把传入名当 name
-    if _is_new_style_unit(unit):
-        unit_key = unit
-        # 已有单元：不要覆盖原显示名（避免把文件名 Y0001 写进 name）
-        display_name = None
+def _save(path: Path, words: list, name: str | None = None, check_status: str | None = None) -> None:
+    """把整份词语列表写回该单元（数据库 words 表，单事务）。
+
+    path 仍是历史签名里的「单元 JSON 路径」，这里反解出 subject/grade/unit 后落库，
+    因此所有老调用点无需改动。name 不为 None 时同时更新单元显示名；
+    check_status 已废弃（状态存在 dictation_stats 表），保留参数只为兼容。
+    """
+    subject, grade, unit = _unit_coords_from_path(path)
+    database.replace_unit_words(subject, grade, unit, words)
+    if name is not None:
+        database.set_unit_name(subject, grade, unit, name)
     else:
-        unit_key = _next_unit_key(subject, grade)
-        display_name = unit  # 新建单元时传入的中文名作为备注/名称
+        # 首次写入时确保 units 表里有这条单元，列表才看得到
+        database.ensure_unit_row(subject, grade, unit)
+
+
+def _write_json_file(path: Path, payload: dict) -> None:
+    """原子写一个 JSON 文件（仅历史数据迁移时使用）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+async def add_word(subject: str, grade: str, unit: str, payload: dict) -> tuple[list, str]:
+    """向单元追加一个词语，立即返回；元数据补全与音频生成在后台异步完成。
+
+    返回 (整个单元的词表, 合并到的单元 key)。第二个元素非空表示这次是并入已有同名单元。
+    """
+    logger.info("添加词语 %s/%s/%s: %s", subject, grade, unit, payload.get("word"))
+    # 单元 key 解析：新格式(Y/E+序号)直接复用；手填名称则先找同名单元（同名合并），
+    # 找不到才新建并把该名称作为显示名
+    unit_key, display_name, merged = _resolve_unit_key_for_write(subject, grade, unit)
     path = unit_path(subject, grade, unit_key)
     path.parent.mkdir(parents=True, exist_ok=True)
     async with _unit_lock(subject, grade, unit_key):
@@ -676,26 +779,22 @@ async def add_word(subject: str, grade: str, unit: str, payload: dict) -> list:
             except Exception:
                 pass
     # 后台异步：补全元数据（仅英语需要联网）+ 生成音频，互不阻塞添加
-    asyncio.create_task(_complete_word(subject, grade, unit_key, word))
-    return words
+    _spawn_bg(_complete_word(subject, grade, unit_key, word))
+    return words, (unit_key if merged else "")
 
 
-async def add_words(subject: str, grade: str, unit: str, items: list) -> list:
+async def add_words(subject: str, grade: str, unit: str, items: list) -> tuple[list, str]:
     """向单元批量追加多个词语（去空、去重），立即返回；元数据与音频后台补全。
 
     单元文件名采用新格式：语文 Y + 序号、英语 E + 序号（如 Y0001 / E0001），
-    按加入时间排序。传入的 unit 若已是新格式则复用，否则视为「备注/名称」，
-    生成新序号文件名并把该名写入 JSON 的 name 字段。
+    按加入时间排序。传入的 unit 若已是新格式则复用；若是手填名称，则本年级已有
+    同名单元时直接并入（不再重复建卡片），没有才新建。
+
+    返回 (整个单元的词表, 合并到的单元 key)；第二个元素非空表示本次是并入同名单元。
     """
     logger.info("批量添加词语 %s/%s/%s: 输入 %d 个", subject, grade, unit, len(items))
-    # 解析单元 key 与显示名
-    if _is_new_style_unit(unit):
-        unit_key = unit
-        # 已有单元：不要覆盖原显示名（避免把文件名 Y0001 写进 name）
-        display_name = None
-    else:
-        unit_key = _next_unit_key(subject, grade)
-        display_name = unit  # 新建单元时传入的中文名作为备注/名称
+    # 解析单元 key 与显示名（同名合并在这里完成）
+    unit_key, display_name, merged = _resolve_unit_key_for_write(subject, grade, unit)
     path = unit_path(subject, grade, unit_key)
     path.parent.mkdir(parents=True, exist_ok=True)
     async with _unit_lock(subject, grade, unit_key):
@@ -707,25 +806,31 @@ async def add_words(subject: str, grade: str, unit: str, items: list) -> list:
         seen = {w.get("word") for w in words}
         added = []
         for raw in items:
-            # 支持 "词语" 字符串 或 {"word": "词语", "translation": "释义"}
+            # 支持 "词语" 字符串 或 {"word","pinyin","phonetic","translation"} 对象
+            # （前端「添加」与「导入」统一为「词语：拼音/音标：释义」三列）
             if isinstance(raw, dict):
                 w = _norm(raw.get("word"))
                 trans = (raw.get("translation") or "").strip()
+                pinyin = (raw.get("pinyin") or "").strip()
+                phonetic = (raw.get("phonetic") or "").strip()
             else:
                 w = _norm(raw)
                 trans = ""
+                pinyin = ""
+                phonetic = ""
             if not w or w in seen:
                 continue
             seen.add(w)
             word = {"id": _next_id(words), "word": w}
             if subject == "chinese":
-                word["pinyin"] = auto_pinyin(w)
+                # 用户填了拼音就用用户的，否则自动生成
+                word["pinyin"] = pinyin or auto_pinyin(w)
                 word["translation"] = trans
             else:
-                # 英语：用户传入的注释（translation）直接保留；
-                # 音标先占位，后台联网补全。注释不覆盖用户填写内容。
+                # 英语：用户传入的注释（translation）与音标直接保留；
+                # 缺失的音标/翻译由后台联网补全（不覆盖用户填写内容）
                 word["translation"] = trans
-                word["phonetic"] = ""
+                word["phonetic"] = phonetic
             words.append(word)
             added.append(word)
         # name=None 时 _save 会保留文件原有 name，不覆盖
@@ -738,93 +843,100 @@ async def add_words(subject: str, grade: str, unit: str, items: list) -> list:
                 pass
     # 后台一次性补全所有新词的元数据并生成音频（不阻塞添加响应）
     if added:
-        asyncio.create_task(_complete_words(subject, grade, unit_key, added))
-    return words
+        _spawn_bg(_complete_words(subject, grade, unit_key, added))
+    return words, (unit_key if merged else "")
 
 
 async def _complete_word(subject: str, grade: str, unit: str, word: dict) -> None:
     """后台补全单条词语的元数据（英语翻译/音标）并生成音频。"""
     _progress_start(subject, grade, unit, 1)
-    if subject == "english" and (not word.get("translation") or not word.get("phonetic")):
-        try:
-            if not word.get("translation"):
-                word["translation"] = await asyncio.to_thread(translator.en_to_zh, word["word"], True) or ""
-            if not word.get("phonetic"):
-                word["phonetic"] = await asyncio.to_thread(translator.en_phonetic, word["word"], True) or ""
-        except Exception as exc:
-            logger.error("补全元数据失败 %s/%s/%s [%s]: %s", subject, grade, unit, word.get("word", ""), exc)
-        # 写回补全后的元数据（加锁，避免与并发请求/后台任务交错写回丢词）
-        async with _unit_lock(subject, grade, unit):
-            path = unit_path(subject, grade, unit)
-            cur = get_words(subject, grade, unit)
-            for w in cur:
-                if w.get("id") == word.get("id"):
-                    w["translation"] = word.get("translation", "")
-                    w["phonetic"] = word.get("phonetic", "")
-                    break
-            _save(path, cur)
-    await _ensure_audio(subject, grade, unit, word)
-    _progress_tick(subject, grade, unit, phase="audio")
-    _progress_finish(subject, grade, unit)
+    try:
+        if subject == "english" and (not word.get("translation") or not word.get("phonetic")):
+            try:
+                if not word.get("translation"):
+                    word["translation"] = await asyncio.to_thread(translator.en_to_zh, word["word"], True) or ""
+                if not word.get("phonetic"):
+                    word["phonetic"] = await asyncio.to_thread(translator.en_phonetic, word["word"], True) or ""
+            except Exception as exc:
+                logger.error("补全元数据失败 %s/%s/%s [%s]: %s", subject, grade, unit, word.get("word", ""), exc)
+            # 写回补全后的元数据（加锁，避免与并发请求/后台任务交错写回丢词）
+            async with _unit_lock(subject, grade, unit):
+                path = unit_path(subject, grade, unit)
+                cur = get_words(subject, grade, unit)
+                for w in cur:
+                    if w.get("id") == word.get("id"):
+                        w["translation"] = word.get("translation", "")
+                        w["phonetic"] = word.get("phonetic", "")
+                        break
+                _save(path, cur)
+        await _ensure_audio(subject, grade, unit, word)
+        _progress_tick(subject, grade, unit, phase="audio")
+    finally:
+        # 必须无条件收尾：中途抛异常（DB 锁/磁盘错误）时若跳过 _progress_finish，
+        # 进度会永远挂在「进行中」，前端无限轮询且卡片进度条卡住（内存里残留僵尸任务）
+        _progress_finish(subject, grade, unit)
 
 
 async def _complete_words(subject: str, grade: str, unit: str, added: list) -> None:
     """后台批量补全新词的元数据并生成音频（整单元一次写回，避免并发写冲突）。"""
     _progress_start(subject, grade, unit, len(added))
-    path = unit_path(subject, grade, unit)
-    if subject == "english":
-        try:
-            for w in added:
-                if not w.get("translation"):
-                    w["translation"] = await asyncio.to_thread(translator.en_to_zh, w["word"], True) or ""
-                if not w.get("phonetic"):
-                    w["phonetic"] = await asyncio.to_thread(translator.en_phonetic, w["word"], True) or ""
-        except Exception as exc:
-            logger.error("批量补全元数据失败 %s/%s/%s: %s", subject, grade, unit, exc)
-        # 一次性写回补全后的元数据（加锁）
+    try:
+        path = unit_path(subject, grade, unit)
+        if subject == "english":
+            try:
+                for w in added:
+                    if not w.get("translation"):
+                        w["translation"] = await asyncio.to_thread(translator.en_to_zh, w["word"], True) or ""
+                    if not w.get("phonetic"):
+                        w["phonetic"] = await asyncio.to_thread(translator.en_phonetic, w["word"], True) or ""
+            except Exception as exc:
+                logger.error("批量补全元数据失败 %s/%s/%s: %s", subject, grade, unit, exc)
+            # 一次性写回补全后的元数据（加锁）
+            async with _unit_lock(subject, grade, unit):
+                cur = get_words(subject, grade, unit)
+                by_id = {w.get("id"): w for w in added}
+                for w in cur:
+                    if w.get("id") in by_id:
+                        src = by_id[w.get("id")]
+                        w["translation"] = src.get("translation", "")
+                        w["phonetic"] = src.get("phonetic", "")
+                _save(path, cur)
+        elif subject == "chinese":
+            # 中文：注释由 AI 异步生成，与英语对称写回文件
+            try:
+                for w in added:
+                    if not w.get("translation"):
+                        w["translation"] = await asyncio.to_thread(translator.zh_definition, w["word"], True)
+                        w["translation"] = (w["translation"] or {}).get("definition", "") or ""
+            except Exception as exc:
+                logger.error("中文补全注释失败 %s/%s/%s: %s", subject, grade, unit, exc)
+            async with _unit_lock(subject, grade, unit):
+                cur = get_words(subject, grade, unit)
+                by_id = {w.get("id"): w for w in added}
+                for w in cur:
+                    if w.get("id") in by_id:
+                        w["translation"] = by_id[w.get("id")].get("translation", "")
+                _save(path, cur)
+        # 逐个生成音频（已存在则跳过），生成后统一写回文件名，避免每词全量读写 JSON
         async with _unit_lock(subject, grade, unit):
-            cur = get_words(subject, grade, unit)
-            by_id = {w.get("id"): w for w in added}
-            for w in cur:
-                if w.get("id") in by_id:
-                    src = by_id[w.get("id")]
-                    w["translation"] = src.get("translation", "")
-                    w["phonetic"] = src.get("phonetic", "")
-            _save(path, cur)
-    elif subject == "chinese":
-        # 中文：注释由 AI 异步生成，与英语对称写回文件
-        try:
             for w in added:
-                if not w.get("translation"):
-                    w["translation"] = await asyncio.to_thread(translator.zh_definition, w["word"], True)
-                    w["translation"] = (w["translation"] or {}).get("definition", "") or ""
-        except Exception as exc:
-            logger.error("中文补全注释失败 %s/%s/%s: %s", subject, grade, unit, exc)
-        async with _unit_lock(subject, grade, unit):
+                await _ensure_audio(subject, grade, unit, w, write_back=False)
+                _progress_tick(subject, grade, unit, phase="audio")
+            # 收尾统一写回：批量更新 audio 字段，仅一次 _save（P3 性能优化）
             cur = get_words(subject, grade, unit)
-            by_id = {w.get("id"): w for w in added}
-            for w in cur:
-                if w.get("id") in by_id:
-                    w["translation"] = by_id[w.get("id")].get("translation", "")
-            _save(path, cur)
-    # 逐个生成音频（已存在则跳过），生成后统一写回文件名，避免每词全量读写 JSON
-    async with _unit_lock(subject, grade, unit):
-        for w in added:
-            await _ensure_audio(subject, grade, unit, w, write_back=False)
-            _progress_tick(subject, grade, unit, phase="audio")
-        # 收尾统一写回：批量更新 audio 字段，仅一次 _save（P3 性能优化）
-        cur = get_words(subject, grade, unit)
-        changed = False
-        for w in added:
-            fname = _audio_filename(w)
-            target = next((x for x in cur if x.get("id") == w.get("id")), None)
-            if target is not None and target.get("audio") != fname:
-                target["audio"] = fname
-                changed = True
-        if changed:
-            _save(path, cur)
-    logger.info("后台补全完成 %s/%s/%s: %d 个词语", subject, grade, unit, len(added))
-    _progress_finish(subject, grade, unit)
+            changed = False
+            for w in added:
+                fname = _audio_filename(w)
+                target = next((x for x in cur if x.get("id") == w.get("id")), None)
+                if target is not None and target.get("audio") != fname:
+                    target["audio"] = fname
+                    changed = True
+            if changed:
+                _save(path, cur)
+        logger.info("后台补全完成 %s/%s/%s: %d 个词语", subject, grade, unit, len(added))
+    finally:
+        # 同样必须无条件收尾，避免异常时进度永远停在「进行中」
+        _progress_finish(subject, grade, unit)
 
 
 async def _ensure_audio(subject: str, grade: str, unit: str, word: dict, write_back: bool = True) -> None:
@@ -937,81 +1049,195 @@ def _remove_word_audio(subject: str, word: str, grade: str = "", unit: str = "")
 
 
 async def delete_unit(subject: str, grade: str, unit: str) -> bool:
-    """删除整个单元（删除单元目录：含词语 JSON 与所有音频），并同步删除数据库元数据。
-    若该年级下再无其它单元（空目录），自动删除空年级目录并清理名称记录。
-    使用与 add_words/rename_unit 相同的单元锁，避免并发读写竞态。"""
+    """删除整个单元：数据库里的词语与元数据、磁盘上的音频目录一并清除。
+
+    若该年级下再无其它单元，自动清理空年级目录与年级名记录。
+    使用与 add_words/rename_unit 相同的单元锁，避免并发读写竞态。
+    """
     logger.info("删除单元 %s/%s/%s", subject, grade, unit)
-    async with _unit_lock(subject, grade, _safe_name(unit)):
-        unit_dir = config.SUBJECT_DATA_DIR[subject] / grade / _safe_name(unit)
-        database.delete_unit_meta(subject, grade, _safe_name(unit))
-        # 新结构：单元是一个目录，整体删除
+    unit_key = _safe_name(unit)
+    async with _unit_lock(subject, grade, unit_key):
+        unit_dir = config.SUBJECT_DATA_DIR[subject] / grade / unit_key
+        existed = database.unit_exists(subject, grade, unit_key) or unit_dir.is_dir()
+        if not existed:
+            return False
+        database.delete_unit_meta(subject, grade, unit_key)
         if unit_dir.exists() and unit_dir.is_dir():
             shutil.rmtree(unit_dir, ignore_errors=True)
         else:
-            # 兼容旧平铺结构：仅一个 .json 文件
+            # 兼容旧平铺结构：残留的 .json 一并清掉
             path = _resolve_unit_path(subject, grade, unit)
             if path.exists():
-                path.unlink()
-            else:
-                return False
-        # 删除后检查该年级是否还有其他单元，若为空则删除空年级目录
-        grade_dir = config.SUBJECT_DATA_DIR[subject] / grade
+                path.unlink(missing_ok=True)
+
+        # 该年级下已无任何单元：删除空目录与年级名
         try:
-            has_remaining = any(
-                (grade_dir / child).is_dir() and not (grade_dir / child).name.startswith(".")
-                for child in os.listdir(grade_dir)
-            ) if grade_dir.exists() else False
+            remaining = database.list_unit_ids(subject, grade)
         except Exception:
-            has_remaining = True
-        if grade_dir.exists() and not has_remaining:
+            remaining = ["?"]
+        grade_dir = config.SUBJECT_DATA_DIR[subject] / grade
+        if not remaining:
             try:
-                shutil.rmtree(grade_dir, ignore_errors=True)
+                if grade_dir.exists():
+                    shutil.rmtree(grade_dir, ignore_errors=True)
                 try:
                     database.delete_grade_name(subject, grade)
                 except Exception:
                     pass
-                logger.info("已自动删除空年级目录: %s/%s", subject, grade)
+                logger.debug("已自动删除空年级目录: %s/%s", subject, grade)
             except Exception as exc:
                 logger.warning("删除空年级目录失败 %s/%s: %s", subject, grade, exc)
         return True
 
 
 async def rename_unit(subject: str, grade: str, unit: str, new_name: str) -> None:
-    """修改单元显示名（JSON 的 name 字段 + 数据库 units.name）。
+    """修改单元显示名（数据库 units.name 单一真源）。
 
-    注意：仅改「显示名」，不改变单元目录名（即 unit id，如 Y0001），
-    避免改动目录导致前端缓存的路径失效或音频文件错位。
-    读改写在 per-unit 锁内完成，避免并发写冲突。
+    注意：仅改「显示名」，不改变单元 id（如 Y0001），
+    避免改动导致前端缓存的路径失效或音频文件错位。
     """
     name = (new_name or "").strip()
     if not name:
         raise ValueError("名称不能为空")
-    async with _unit_lock(subject, grade, unit):
-        path = unit_path(subject, grade, unit)
-        words = get_words(subject, grade, unit)  # 读现有词语，保留不变
-        _save(path, words, name=name)
-        try:
-            database.set_unit_name(subject, grade, unit, name)
-        except Exception as exc:
-            logger.warning("单元名写入数据库失败（已写 JSON）%s/%s/%s: %s", subject, grade, unit, exc)
+    try:
+        database.set_unit_name(subject, grade, unit, name)
+    except Exception as exc:
+        logger.error("单元名写入数据库失败 %s/%s/%s: %s", subject, grade, unit, exc)
+        raise
     logger.info("重命名单元 %s/%s/%s -> %s", subject, grade, unit, name)
 
 
 def delete_grade(subject: str, grade: str) -> bool:
-    """删除整个年级（删除其目录及下所有单元目录与音频，并同步删除数据库元数据）。"""
+    """删除整个年级：数据库里的单元/词语/统计与磁盘上的音频目录一并清除。"""
     logger.info("删除年级 %s/%s", subject, grade)
     grade_dir = config.SUBJECT_DATA_DIR[subject] / grade
+    existed = grade_dir.is_dir()
+    try:
+        if database.list_unit_ids(subject, grade):
+            existed = True
+    except Exception:
+        pass
     database.delete_grade_meta(subject, grade)
     if grade_dir.exists() and grade_dir.is_dir():
         shutil.rmtree(grade_dir, ignore_errors=True)
-        # 若年级目录被清空则尝试移除（非空则不强行）
         if grade_dir.exists() and not any(grade_dir.iterdir()):
             try:
                 grade_dir.rmdir()
             except OSError:
                 pass
-        return True
-    return False
+    return existed
+
+
+def clear_study(subject: str, grade: str, unit: str) -> dict:
+    """把单元的学习次数清零（仅计数，不动掌握词语）。
+
+    对应卡片上的「清除学习次数」；掌握词语的清除是另一个入口（词语管理 → 清除掌握词语）。
+    """
+    database.clear_study_state(subject, grade, unit)
+    return {"status": "ok"}
+
+
+def reorder_grades(subject: str, order: list) -> dict:
+    """按前端拖拽后的顺序保存年级排序（编辑模式）。"""
+    ids = [str(x) for x in (order or []) if str(x or "").strip()]
+    database.set_grade_order(subject, ids)
+    return {"order": ids}
+
+
+def reorder_units(subject: str, grade: str, order: list) -> dict:
+    """按前端拖拽后的顺序保存某年级下的单元排序（编辑模式）。"""
+    ids = [str(x) for x in (order or []) if str(x or "").strip()]
+    database.set_unit_order(subject, grade, ids)
+    return {"order": ids}
+
+
+def merge_grade(subject: str, from_grade: str, to_grade: str) -> dict:
+    """把 from 年级合并进 to 年级（两个年级同名时使用）。
+
+    合并规则：
+      - from 年级下的单元整体迁到 to 年级，词语 id、音频文件、听写统计全部保留；
+      - 单元 id 在 to 年级下已被占用时（如两边都有 Y0001），自动分配新的空闲 id
+        （Y0002...），并把该单元的音频目录一起改名，不会覆盖已有单元；
+      - 迁移完成后删除 from 年级（数据库记录 + 磁盘空目录）。
+    """
+    if not from_grade or not to_grade:
+        raise ValueError("年级不能为空")
+    if from_grade == to_grade:
+        raise ValueError("源年级与目标年级相同，无需合并")
+    base = config.SUBJECT_DATA_DIR[subject]
+    from_units = database.list_unit_ids(subject, from_grade)
+    taken = set(database.list_unit_ids(subject, to_grade))
+    moved = 0
+    prefix = _UNIT_PREFIX.get(subject, "U")
+
+    def _occupied(unit_key: str) -> bool:
+        """目标年级下该 unit id 是否已被占用（units 行或残留词语都算）。"""
+        if unit_key in taken:
+            return True
+        try:
+            return database.count_unit_words(subject, to_grade, unit_key) > 0
+        except Exception:
+            return True
+
+    for unit_id in from_units:
+        target = unit_id
+        # 目标年级下已有同 unit id：分配新的空闲 id，避免覆盖已有单元的词与音频
+        if _occupied(target):
+            seq = 0
+            for key in taken:
+                if len(key) > 1 and key[0] == prefix and key[1:].isdigit():
+                    seq = max(seq, int(key[1:]))
+            seq += 1
+            while _occupied(f"{prefix}{seq:04d}"):
+                seq += 1
+            target = f"{prefix}{seq:04d}"
+        # 先落库（词语不丢），再搬磁盘音频目录
+        display = database.move_unit_to_grade(subject, from_grade, unit_id, to_grade, target)
+        taken.add(target)
+        src_dir = base / from_grade / _safe_name(unit_id)
+        dst_dir = base / to_grade / _safe_name(target)
+        if src_dir.is_dir():
+            try:
+                dst_dir.parent.mkdir(parents=True, exist_ok=True)
+                if dst_dir.exists():
+                    # 极端情况（目标目录已存在）：逐个文件并入
+                    for child in list(src_dir.iterdir()):
+                        shutil.move(str(child), str(dst_dir / child.name))
+                    shutil.rmtree(src_dir, ignore_errors=True)
+                else:
+                    shutil.move(str(src_dir), str(dst_dir))
+            except Exception as exc:
+                logger.warning(
+                    "合并年级时移动音频目录失败 %s/%s/%s -> %s/%s: %s",
+                    subject, from_grade, unit_id, to_grade, target, exc,
+                )
+        else:
+            # 兼容旧平铺 JSON 结构：{grade}/{unit}.json
+            flat = base / from_grade / f"{_safe_name(unit_id)}.json"
+            if flat.exists():
+                try:
+                    flat.unlink()
+                except OSError:
+                    pass
+        moved += 1
+        logger.debug(
+            "合并年级：单元 %s/%s/%s -> %s/%s（%s）",
+            subject, from_grade, unit_id, to_grade, target, display,
+        )
+    # 清理源年级残留：数据库年级名/空单元记录 + 已被搬空的目录
+    database.delete_grade_meta(subject, from_grade)
+    grade_dir = base / from_grade
+    if grade_dir.exists():
+        try:
+            if any(grade_dir.iterdir()):
+                # 仍有未迁移内容（如数据库无记录的孤儿音频目录）：保留，避免误删数据
+                logger.warning("合并年级：源年级目录仍有内容，已保留 %s", grade_dir)
+            else:
+                grade_dir.rmdir()
+        except OSError as exc:
+            logger.warning("合并年级：清理源年级空目录失败 %s: %s", grade_dir, exc)
+    logger.info("合并年级完成 %s: %s -> %s，共迁移 %s 个单元", subject, from_grade, to_grade, moved)
+    return {"from": from_grade, "to": to_grade, "moved": moved}
 
 
 async def generate_word_audio(subject: str, grade: str, unit: str, word_id: int) -> bool:
@@ -1068,12 +1294,316 @@ async def regenerate_unit_audio(subject: str, grade: str, unit: str) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# 词库导出 / 导入（JSON，供「语文听写」顶部按钮使用）
+# --------------------------------------------------------------------------- #
+def _export_word(w: dict) -> dict:
+    """导出单个词语：「词语 + 拼音/音标 + 释义」，拼音/音标与释义都允许为空。
+
+    中文导出 pinyin、英语导出 phonetic（都为空就不写该字段）；id、audio 等
+    运行时字段一律不导出。
+    """
+    out: dict = {"word": str(w.get("word") or "").strip()}
+    pinyin = str(w.get("pinyin") or "").strip()
+    phonetic = str(w.get("phonetic") or "").strip()
+    if pinyin:
+        out["pinyin"] = pinyin
+    if phonetic:
+        out["phonetic"] = phonetic
+    translation = str(w.get("translation") or "").strip()
+    if translation:
+        out["translation"] = translation
+    return out
+
+
+def _existing_units(subject: str, grade: str) -> dict[str, str]:
+    """返回某年级下已存在的单元 {单元id: 显示名}（来自数据库 units 表）。"""
+    out: dict[str, str] = {}
+    try:
+        for unit_id in database.list_unit_ids(subject, grade):
+            out[unit_id] = _load_unit_name(subject, grade, unit_id)
+    except Exception as exc:
+        logger.warning("读取已有单元失败 %s/%s: %s", subject, grade, exc)
+    return out
+
+
+def dumps_wordbank(units: list[dict]) -> str:
+    """把词库导出为纯文本（导出格式 = 导入格式，不用任何 JSON 符号）：
+
+        年级；六年级上学期
+        名称；第一单元
+        蔚蓝：wèi lán：像晴朗天空那样的颜色
+        徘徊：在一个地方来回地走
+
+    规则：每个单元前写两行「年级；年级名」「名称；卡片名」（年级和名称各占一行，
+    不能写在同一行），空一行分隔单元；一行一个词语，用中文冒号「：」分隔：
+      - 有拼音/音标 + 有释义：词语：拼音：释义
+      - 没有拼音/音标：词语：释义（省略中间那一列）
+      - 只有拼音/音标：词语：拼音
+    冒号不会和释义里的中文逗号（如「腿脚不灵便，走路缓慢」）冲突。
+    """
+    lines: list[str] = []
+    for u in units or []:
+        lines.append(f"年级；{u.get('grade') or ''}")
+        lines.append(f"名称；{u.get('unit') or ''}")
+        for w in u.get("words") or []:
+            word = str(w.get("word") or "").strip()
+            if not word:
+                continue
+            pron = str(w.get("pinyin") or w.get("phonetic") or "").strip()
+            translation = str(w.get("translation") or "").strip()
+            if pron and translation:
+                lines.append(f"{word}：{pron}：{translation}")
+            elif pron:
+                lines.append(f"{word}：{pron}")
+            elif translation:
+                lines.append(f"{word}：{translation}")
+            else:
+                lines.append(word)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n" if lines else ""
+
+
+def export_wordbank(subject: str, selections: list[dict]) -> list[dict]:
+    """按所选单元导出为统一的「单元数组」（与导入格式完全相同）。
+
+    selections 形如 [{"grade": "二年级下学期", "unit": "Y0001"}, ...]
+    返回 [{"grade": 年级名, "unit": 单元名, "words": [{word, pinyin, translation}, ...]}, ...]
+    """
+    units: list[dict] = []
+    for sel in selections or []:
+        if not isinstance(sel, dict):
+            continue
+        grade = str(sel.get("grade") or "").strip()
+        unit = str(sel.get("unit") or "").strip()
+        if not grade or not unit:
+            continue
+        words = [
+            w for w in (
+                _export_word(item)
+                for item in get_words(subject, grade, unit)
+                if isinstance(item, dict)
+            )
+            if w["word"]
+        ]
+        units.append(
+            {
+                # 年级用目录名（即用户创建时填的名字），导入时直接落回同一目录
+                "grade": grade,
+                # 单元用显示名：导入时按名称匹配已有卡片，不再依赖内部 Y0001 之类的 id
+                "unit": _load_unit_name(subject, grade, unit),
+                "words": words,
+            }
+        )
+    return sorted(units, key=lambda u: (str(u["grade"]), str(u["unit"])))
+
+
+async def _merge_words_into_unit(
+    subject: str,
+    grade_id: str,
+    unit_key: str,
+    unit_name: str,
+    items: list,
+    created: bool,
+    batch_seen: set[str] | None = None,
+) -> tuple[int, int]:
+    """把一批词语合并进单元 JSON（按词语文本去重），返回 (新增数, 跳过数)。
+
+    去重范围：单元里已有的词语 + 本次导入前面单元已经导入过的词语
+    （batch_seen 由 import_units 按「年级」维护，同一年级里同一个词只保留第一次出现）。
+    单元已存在时保留原有词语的 id / 音频与显示名；新建时写入 unit_name。
+    """
+    added = 0
+    skipped = 0
+    async with _unit_lock(subject, grade_id, unit_key):
+        path = unit_path(subject, grade_id, unit_key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        words = get_words(subject, grade_id, unit_key)
+        existing = {str(w.get("word") or "").strip() for w in words if isinstance(w, dict)}
+        next_id = _next_id(words)
+        for item in items or []:
+            if isinstance(item, str):
+                text, meta = item.strip(), {}
+            elif isinstance(item, dict):
+                text, meta = str(item.get("word") or "").strip(), item
+            else:
+                skipped += 1
+                continue
+            if not text or text in existing or (batch_seen is not None and text in batch_seen):
+                skipped += 1
+                continue
+            existing.add(text)
+            if batch_seen is not None:
+                batch_seen.add(text)
+            word: dict = {"id": next_id, "word": text}
+            next_id += 1
+            if subject == "chinese":
+                # 拼音优先用文件里写的（可人工纠正多音字），没写就本地 pypinyin 自动生成
+                # （纯本地计算、不联网，所以「拼音」在导入文件里是可选的）
+                word["pinyin"] = str(meta.get("pinyin") or "").strip() or auto_pinyin(text)
+                word["translation"] = str(meta.get("translation") or "")
+            else:
+                word["phonetic"] = str(meta.get("phonetic") or "")
+                word["translation"] = str(meta.get("translation") or "")
+            words.append(word)
+            added += 1
+        # 合并进已有单元时 name 传 None，保留原显示名
+        _save(path, words, name=(unit_name if (created and unit_name) else None))
+    if created and unit_name:
+        try:
+            database.set_unit_name(subject, grade_id, unit_key, unit_name)
+        except Exception as exc:
+            logger.warning("导入写单元名失败 %s/%s/%s: %s", subject, grade_id, unit_key, exc)
+    return added, skipped
+
+
+def _find_unit_by_name(existing_units: dict[str, str], unit_name: str) -> str:
+    """按显示名在已有单元里查找（返回单元 id，找不到返回空串）。"""
+    if not unit_name:
+        return ""
+    for uid, uname in existing_units.items():
+        if uname == unit_name:
+            return uid
+    return ""
+
+
+def _resolve_unit_key_for_write(subject: str, grade: str, unit: str) -> tuple[str, str | None, bool]:
+    """把「新建单元 / 追加词语」传入的 unit 解析成单元 key。
+
+    返回 (unit_key, display_name, merged)：
+      - 已是新格式（Y0001 / E0001）：直接复用，display_name=None 表示不改显示名；
+      - 否则当作手填的单元名：本年级下已有同名单元就合并进去（同名不重复建卡片），
+        此时 merged=True、display_name=None（保留原显示名）；
+      - 只有确实不存在时才新建，并把该名称作为显示名（merged=False）。
+    """
+    if _is_new_style_unit(unit):
+        return unit, None, False
+    name = str(unit or "").strip()
+    if name:
+        hit = _find_unit_by_name(_existing_units(subject, grade), name)
+        if hit:
+            logger.info("单元同名合并 %s/%s: 「%s」并入已有单元 %s", subject, grade, name, hit)
+            return hit, None, True
+    return _next_unit_key(subject, grade), name, False
+
+
+async def import_words(
+    subject: str,
+    grade: str,
+    unit: str,
+    items: list,
+    batch_seen: set[str] | None = None,
+) -> dict:
+    """【简化导入】把一组词语导入到指定「年级 / 单元」，两个名字都由用户手填。
+
+    规则：
+      - 年级下已有同名单元：合并进去（按词语去重，原内容与卡片名不变）；
+      - 否则新建单元（自动分配 Y/E 序号），卡片名即手填的单元名；
+      - items 支持 ["词语", ...] 或 [{"word","pinyin","translation"}, ...]；
+      - 词语重复（单元里已有，或本次导入同一批里前面单元已导入过）直接跳过；
+      - 不生成音频、不拉取释义（导入后可在词表里按需刷新）。
+
+    返回 {"unit": "Y0001", "unit_name": "第五单元", "created": true, "added": 12, "skipped": 0}
+    """
+    grade_id = _safe_name(str(grade or "").strip())
+    if not grade_id:
+        raise ValueError("年级名称不能为空")
+    unit_name = str(unit or "").strip()
+    if not unit_name:
+        raise ValueError("单元名称不能为空")
+    if not isinstance(items, list):
+        raise ValueError("词语内容格式不正确：应为数组")
+
+    (config.SUBJECT_DATA_DIR[subject] / grade_id).mkdir(parents=True, exist_ok=True)
+    existing_units = _existing_units(subject, grade_id)
+    unit_key = _find_unit_by_name(existing_units, unit_name)
+    created = not unit_key
+    if created:
+        unit_key = _next_unit_key(subject, grade_id)
+    added, skipped = await _merge_words_into_unit(
+        subject, grade_id, unit_key, unit_name, items, created, batch_seen
+    )
+    logger.debug(
+        "导入词语完成 %s/%s/%s(%s): 新增 %s，跳过 %s",
+        subject, grade_id, unit_key, unit_name, added, skipped,
+    )
+    return {
+        "grade": grade_id,
+        "unit": unit_key,
+        "unit_name": unit_name,
+        "created": created,
+        "added": added,
+        "skipped": skipped,
+    }
+
+
+async def import_units(subject: str, units: list[dict]) -> dict:
+    """导入词库（与导出的「单元数组」格式完全一致，导入导出同一种文件）。
+
+    文件结构：
+        [
+          {"grade": "二年级下学期", "unit": "第五单元",
+           "words": [{"word": "蔚蓝", "pinyin": "wèi lán", "translation": "..."}, ...]},
+          ...
+        ]
+
+    规则：
+      - grade 落目录（不存在自动建）；unit 按卡片名匹配——同名合并（按词语去重、
+        原内容与卡片名不变），否则新建卡片并自动分配 Y/E 序号；
+      - 词语去重：单元里已有的、以及同一年级里本批文件前面单元已导入过的，
+        一律跳过（同一个词只保留第一次出现的那条）；
+      - 文件里不写菜单/科目：从哪个菜单导入就属于哪个科目（由调用方传 subject）；
+      - 不生成音频、不拉取释义（导入后可在词表里按需刷新）。
+
+    返回 {"units": n, "created_units": n, "added": n, "skipped": n, "grades": ["..."]}
+    """
+    if not isinstance(units, list):
+        raise ValueError("导入文件格式不正确：应为单元数组 [{grade, unit, words}]")
+
+    stat = {"units": 0, "created_units": 0, "added": 0, "skipped": 0, "grades": []}
+    # 本次导入已收录的词语，按年级隔离（不同年级的同一个词各自保留）
+    batch_seen: dict[str, set[str]] = {}
+    for idx, item in enumerate(units):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {idx + 1} 项不是对象，应为 {{grade, unit, words}}")
+        grade = str(item.get("grade") or "").strip()
+        unit = str(item.get("unit") or item.get("name") or "").strip()
+        words = item.get("words")
+        if not grade:
+            raise ValueError(f"第 {idx + 1} 项缺少 grade（年级名）")
+        if not unit:
+            raise ValueError(f"第 {idx + 1} 项缺少 unit（卡片 / 单元名）")
+        if not isinstance(words, list):
+            raise ValueError(f"第 {idx + 1} 项缺少 words 数组")
+        seen = batch_seen.setdefault(grade, set())
+        res = await import_words(subject, grade, unit, words, seen)
+        stat["units"] += 1
+        stat["added"] += res["added"]
+        stat["skipped"] += res["skipped"]
+        if res["created"]:
+            stat["created_units"] += 1
+        if res["grade"] not in stat["grades"]:
+            stat["grades"].append(res["grade"])
+
+    logger.info(
+        "导入词库完成 %s: 单元 %s（新建 %s）/ 新增 %s 词，跳过重复 %s",
+        subject, stat["units"], stat["created_units"], stat["added"], stat["skipped"],
+    )
+    return stat
+
+
+# --------------------------------------------------------------------------- #
 # 听写次数统计
 # --------------------------------------------------------------------------- #
 def record_dictation(subject: str, grade: str, unit: str, words: list | None = None) -> dict:
     """记录一次完整听写（整单元词语全部报完），返回最新听写次数、最近听写时间与本次听写的词 id 列表。"""
     unit = _safe_name(unit)
     times = database.increment_dictation_times(subject, grade, unit, words=words)
+    # 当日学习流水：供 MQTT 每日汇总播报按科目统计（失败不影响听写记录）
+    try:
+        count = len(words) if words else database.count_unit_words(subject, grade, unit)
+        database.record_daily_study(subject, count)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("记录每日学习事件失败(不影响听写): %s", exc)
     last_time = database.get_dictation_last_time(subject, grade, unit)
     dict_words = database.get_dictation_words(subject, grade, unit)
     return {"times": times, "lastDictationTime": last_time, "words": dict_words}
@@ -1103,6 +1633,8 @@ def _default_settings() -> dict:
         "count": _int("dictation_count", config.DEFAULT_DICTATION_COUNT),
         "chinese_interval": _int("chinese_interval", config.DEFAULT_PLAY_INTERVAL),
         "english_interval": _int("english_interval", config.DEFAULT_PLAY_INTERVAL),
+        # 已听写过的词语排到后面（默认开启）
+        "seen_last": _bool("dictation_seen_last", True),
         "random": _bool("dictation_random", config.DEFAULT_DICTATION_SETTINGS["random"]),
         "chinese_random": _bool(
             "chinese_random",
@@ -1152,11 +1684,32 @@ async def start_dictation(subject: str, grade: str, unit: str, overrides: dict) 
                 "random": random_order,
                 "reveal": reveal,
                 "repeat": repeat,
+                "seen_last": bool(settings.get("seen_last")),
             },
         }
 
+    # 累计已听写过的词 id（跨多次听写累积），用于「已听写过的词语排到后面」
+    try:
+        heard_ids = {str(x) for x in database.get_heard_ids(subject, grade, unit)}
+    except Exception as exc:
+        logger.warning("读取已听写词 id 失败 %s/%s/%s: %s", subject, grade, unit, exc)
+        heard_ids = set()
+
     pool = list(words)
-    if random_order:
+    if settings.get("seen_last") and heard_ids:
+        # 设置开启：把「累计已听写过」的词排到最后，本轮优先报还没听写过的词
+        fresh = [w for w in pool if str(w.get("id")) not in heard_ids]
+        seen = [w for w in pool if str(w.get("id")) in heard_ids]
+        if random_order:
+            random.shuffle(fresh)
+            random.shuffle(seen)
+        pool = fresh + seen
+        if fresh:
+            logger.debug(
+                "已听写词语置后 %s/%s/%s: 未听写 %s 个，已听写 %s 个",
+                subject, grade, unit, len(fresh), len(seen),
+            )
+    elif random_order:
         random.shuffle(pool)
     if count and count < len(pool):
         pool = pool[:count]
@@ -1183,17 +1736,44 @@ async def start_dictation(subject: str, grade: str, unit: str, overrides: dict) 
                 "audio": _predict_url(w),
                 "has_audio": _has_audio(w),
                 "round": r + 1,
+                # 是否已经听写过（前端按设置把这类词排到最后）
+                "seen": str(w.get("id")) in heard_ids,
             })
 
     # 后台异步生成全部音频（不阻塞返回），前端播放到时通常已就绪；
     # 同时前端也会预取后续词语，进一步保证不卡顿。
+    # 生成成功后把文件名写回 words.audio_file：否则库里永远记不到音频，
+    # 卡片统计、导出等只看该字段的地方会误报「音频 0 / N」。
     async def _gen_all():
+        got: dict = {}
         for w in pool:
             try:
-                await tts.generate_audio_opus(w["word"], voice, _audio_file_path(subject, grade, unit, w))
+                path = _audio_file_path(subject, grade, unit, w)
+                await tts.generate_audio_opus(w["word"], voice, path)
+                if path.exists() and path.stat().st_size > 0:
+                    got[w.get("id")] = path.name
             except Exception as exc:
                 logger.error("听写音频后台生成失败 [%s]: %s", w.get("word", ""), exc)
-    asyncio.create_task(_gen_all())
+        if not got:
+            return
+        async with _unit_lock(subject, grade, unit):
+            # 生成期间单元可能已被删除：此时不能写回，否则会把已删词表"复活"
+            try:
+                if unit not in database.list_unit_ids(subject, grade):
+                    logger.debug("听写音频写回跳过（单元已删除）%s/%s/%s", subject, grade, unit)
+                    return
+            except Exception:
+                pass
+            latest = get_words(subject, grade, unit)
+            changed = False
+            for item in latest:
+                name = got.get(item.get("id"))
+                if name and not item.get("audio"):
+                    item["audio"] = name
+                    changed = True
+            if changed:
+                _save(unit_path(subject, grade, unit), latest)
+    _spawn_bg(_gen_all())
 
     return {
         "words": ordered,
@@ -1203,5 +1783,6 @@ async def start_dictation(subject: str, grade: str, unit: str, overrides: dict) 
             "random": random_order,
             "reveal": reveal,
             "repeat": repeat,
+            "seen_last": bool(settings.get("seen_last")),
         },
     }

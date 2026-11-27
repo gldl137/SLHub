@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
 import requests
@@ -21,22 +22,33 @@ import requests
 import config
 import database
 
-logger = logging.getLogger("ocr_client")
+# 挂在 SLHub 命名空间下，才能复用 logutil 的 handler 与 SLHUB_LOG_LEVEL 级别控制
+logger = logging.getLogger("SLHub.ocr")
 
 # 单次 OCR 超时（秒）；重试总次数（含首次）
 OCR_TIMEOUT = 30.0
 OCR_MAX_RETRIES = 2
 
-# 行内分隔符：顿号、中/英文逗号、空格、制表、全角空格
-_LINE_SPLIT = "、，, \t　"
+# 行内分隔符（切多个词语用）：顿号、中/英文逗号、制表、全角空格
+_LINE_SPLIT = "、，,\t　"
+# 英文单词之间允许用空格分隔（中文词语内部可能含空格，故中文不切空格）
+_LINE_SPLIT_EN = _LINE_SPLIT + " "
+
+# 与词库导入格式保持一致：列之间用中文/英文冒号分隔，「词语：拼音：释义」
+_COLON_RE = re.compile(r"[：:]")
+_SEMI_RE = re.compile(r"[;；\t]")
+_CJK_RE = re.compile(r"[\u3400-\u9fff]")
+# 单元头（年级；X / 名称；Y）在「添加」场景没有意义，识别到直接忽略
+_HEADER_RE = re.compile(r"^(年级|名称|单元|卡片)\s*[:：;；]\s*(.+)$")
 
 
-def _split_line(line: str) -> list[str]:
+def _split_line(line: str, subject: str = "chinese") -> list[str]:
     """把单行识别文本按常见分隔符切分为多个词语。"""
+    seps = _LINE_SPLIT_EN if subject == "english" else _LINE_SPLIT
     parts = []
     buf = ""
     for ch in line:
-        if ch in _LINE_SPLIT:
+        if ch in seps:
             if buf:
                 parts.append(buf)
                 buf = ""
@@ -47,18 +59,84 @@ def _split_line(line: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _parse_items(items: list[dict]) -> list[str]:
-    """从 OCR items 解析出词语列表：按行、按行内分隔符切分并去重保序。"""
+def _split_row(line: str) -> dict:
+    """拆分「词语：拼音/音标：释义」一行（后两列可省略）。
+
+    分隔符优先级与前端 wordbank-text.js 一致：
+    冒号 > 分号/Tab（旧文件），这样释义里的中文逗号不会被切开。
+    """
+    colon = _COLON_RE.search(line)
+    sep_re = _COLON_RE if colon else (_SEMI_RE if _SEMI_RE.search(line) else None)
+    if sep_re is None:
+        return {"word": line.strip()}
+    i1 = sep_re.search(line).start()
+    word = line[:i1].strip()
+    rest = line[i1 + 1:]
+    m2 = sep_re.search(rest)
+    if not m2:
+        return {"word": word, "second": rest.strip()}
+    return {
+        "word": word,
+        "second": rest[: m2.start()].strip(),
+        "third": rest[m2.end():].strip(),
+    }
+
+
+def _row_from_line(line: str, subject: str = "chinese") -> dict | None:
+    """把一行识别文本解析为统一结构（词语：拼音/音标：释义）。"""
+    row = _split_row(line)
+    word = (row.get("word") or "").strip()
+    if not word:
+        return None
+    second = (row.get("second") or "").strip()
+    third = (row.get("third") or "").strip()
+    pron_key = "phonetic" if subject == "english" else "pinyin"
+    entry: dict = {"word": word}
+    if third:
+        # 三列：第二列含中文说明第二列其实是释义（被逗号/分号拆开），拼回去
+        if _CJK_RE.search(second):
+            entry["translation"] = f"{second} {third}".strip()
+        else:
+            if second:
+                entry[pron_key] = second
+            entry["translation"] = third
+    elif second:
+        if _CJK_RE.search(second):
+            entry["translation"] = second
+        else:
+            entry[pron_key] = second
+    return entry
+
+
+def _parse_items(items: list[dict], subject: str = "chinese") -> list[dict]:
+    """从 OCR items 解析出统一结构的词语行（去重保序）。
+
+    识别文本若已是「词语：拼音：释义」结构则按列解析；
+    否则按行内分隔符切成多个词语（中文不含空格，英文可用空格分隔）。
+    """
     seen: set[str] = set()
-    result: list[str] = []
+    result: list[dict] = []
+
+    def _push(entry: dict | None) -> None:
+        if not entry:
+            return
+        word = entry["word"]
+        if not word or word in seen:
+            return
+        seen.add(word)
+        result.append(entry)
+
     for it in items or []:
         text = (it.get("text") or "").strip()
         if not text:
             continue
-        for word in _split_line(text):
-            if word not in seen:
-                seen.add(word)
-                result.append(word)
+        if _HEADER_RE.match(text):
+            continue
+        if _COLON_RE.search(text) or _SEMI_RE.search(text):
+            _push(_row_from_line(text, subject))
+            continue
+        for word in _split_line(text, subject):
+            _push({"word": word})
     return result
 
 
@@ -75,8 +153,14 @@ def _resolve_url() -> str:
     return str(config.OCR_SERVICE_URL).rstrip("/")
 
 
-async def ocr_image_bytes(data: bytes, filename: str = "image.png") -> list[str]:
-    """从图片字节识别文字，返回解析后的词语列表。
+async def ocr_image_bytes(data: bytes, filename: str = "image.png", subject: str = "chinese") -> dict:
+    """从图片字节识别文字，返回统一结构的词语行。
+
+    返回 {"words": [纯词语...], "lines": [{"word","pinyin|phonetic","translation"}...]}：
+      - words 供旧调用方/旧前端使用（纯词数组）；
+      - lines 为与词库导入一致的「词语：拼音/音标：释义」结构化行，
+        前端据此回填输入框，保证「图片识别」与「导入/添加」格式统一。
+    subject 决定第二列语义：chinese=拼音，english=音标。
 
     失败（服务不可达 / 识别失败 / success=false）时抛出 RuntimeError，
     由调用方决定如何提示用户（通常降级为手动输入）。
@@ -109,9 +193,10 @@ async def ocr_image_bytes(data: bytes, filename: str = "image.png") -> list[str]
                 raise RuntimeError(f"OCR 服务调用失败：{exc}") from exc
 
     items = await asyncio.to_thread(_post)
-    words = _parse_items(items)
-    logger.info("OCR 识别完成，解析出 %d 个词语", len(words))
-    return words
+    lines = _parse_items(items, subject)
+    words = [row["word"] for row in lines]
+    logger.debug("OCR 识别完成，解析出 %d 个词语", len(words))
+    return {"words": words, "lines": lines}
 
 
 async def ocr_health() -> bool:

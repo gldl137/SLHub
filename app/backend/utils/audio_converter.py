@@ -21,10 +21,14 @@ from pathlib import Path
 from logutil import logger
 
 # ffmpeg 可执行文件路径：
-# 1) 优先使用环境变量 FFMPEG_PATH 指定的绝对路径（容器常将 ffmpeg 放在 /dependencies/ffmpeg）
-# 2) 其次回退到默认的 /dependencies/ffmpeg
-# 3) 最后回退到 PATH 中的 ffmpeg
+# 1) 优先使用环境变量 FFMPEG_PATH 指定的绝对路径
+# 2) 项目依赖目录 <项目>/dependencies/ffmpeg（scripts/common.sh 自动下载到这里，Dockerfile 也打包这里）
+# 3) 容器内镜像内置路径 /app/dependencies/ffmpeg
+# 4) 旧版下载位置 /dependencies/ffmpeg
+# 5) 最后回退到 PATH 中的 ffmpeg
 _FFMPEG_PATH_ENV = os.environ.get("FFMPEG_PATH", "")
+_APP_DEPENDENCIES_FFMPEG = str(Path(__file__).resolve().parents[2] / "dependencies" / "ffmpeg")
+_IMAGE_FFMPEG_PATH = "/app/dependencies/ffmpeg"
 _DEFAULT_FFMPEG_PATH = "/dependencies/ffmpeg"
 
 
@@ -33,10 +37,15 @@ def get_ffmpeg_bin() -> str | None:
 
     查找顺序：
         1. 环境变量 FFMPEG_PATH 指向的文件（存在即可用）
-        2. 默认路径 /dependencies/ffmpeg
-        3. PATH 中的 ffmpeg（shutil.which）
+        2. 项目依赖目录 <项目>/dependencies/ffmpeg
+        3. 镜像内置路径 /app/dependencies/ffmpeg
+        4. 旧版下载位置 /dependencies/ffmpeg
+        5. PATH 中的 ffmpeg（shutil.which）
     """
-    candidates = [p for p in (_FFMPEG_PATH_ENV, _DEFAULT_FFMPEG_PATH) if p]
+    candidates = [
+        p for p in (_FFMPEG_PATH_ENV, _APP_DEPENDENCIES_FFMPEG,
+                    _IMAGE_FFMPEG_PATH, _DEFAULT_FFMPEG_PATH) if p
+    ]
     for cand in candidates:
         cand_path = Path(cand)
         # 可能是直接的可执行文件
@@ -148,7 +157,7 @@ def convert_mp3_to_opus(input_file, output_file, *, remove_source: bool = True) 
             # 清理可能生成的残缺目标文件
             dst.unlink(missing_ok=True)
             return False
-        logger.info("[Convert] Opus 转换成功: %s -> %s", src, dst)
+        logger.debug("[Convert] Opus 转换成功: %s -> %s", src, dst)
         if remove_source:
             src.unlink(missing_ok=True)
         return True

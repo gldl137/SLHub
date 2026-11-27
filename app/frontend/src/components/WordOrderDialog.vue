@@ -5,8 +5,8 @@
     width="900px"
     align-center
     append-to-body
-    class="word-order-dialog"
-    modal-class="word-order-overlay"
+    class="word-order-dialog glass-dialog"
+    modal-class="word-order-overlay glass-overlay"
     @open="onOpen"
     @closed="onClosed"
   >
@@ -107,6 +107,24 @@
           >
             {{ row.word }}
           </span>
+          <button
+            type="button"
+            class="wo-fav-btn"
+            :class="{ 'is-fav': isFav(row) }"
+            :title="isFav(row) ? '取消收藏' : '收藏该词语'"
+            @click.stop="toggleFavorite(row)"
+          >
+            <el-icon><component :is="isFav(row) ? StarFilled : Star" /></el-icon>
+          </button>
+          <button
+            type="button"
+            class="wo-fav-btn wo-wordbook-btn"
+            :class="{ 'is-in-wordbook': isWordInWordbooks(row, wordbookContext) }"
+            title="加入单词本"
+            @click.stop="openWordbookPicker(row)"
+          >
+            <el-icon><Collection /></el-icon>
+          </button>
           <span class="wo-result-group">
             <span
               class="wo-result is-right"
@@ -186,6 +204,28 @@
             <div class="wo-trans">{{ row.translation || '—' }}</div>
           </template>
         </el-table-column>
+        <el-table-column label="操作" width="88" align="center" header-align="center">
+          <template #default="{ row }">
+            <button
+              type="button"
+              class="wo-fav-btn"
+              :class="{ 'is-fav': isFav(row) }"
+              :title="isFav(row) ? '取消收藏' : '收藏该词语'"
+              @click.stop="toggleFavorite(row)"
+            >
+              <el-icon><component :is="isFav(row) ? StarFilled : Star" /></el-icon>
+            </button>
+            <button
+              type="button"
+              class="wo-fav-btn wo-wordbook-btn"
+              :class="{ 'is-in-wordbook': isWordInWordbooks(row, wordbookContext) }"
+              title="加入单词本"
+              @click.stop="openWordbookPicker(row)"
+            >
+              <el-icon><Collection /></el-icon>
+            </button>
+          </template>
+        </el-table-column>
       </el-table>
       <!-- 桌面端汇总 -->
       <div v-if="rows.length" class="wo-summary" :class="summaryClass">
@@ -201,7 +241,8 @@
     width="min(92vw, 720px)"
     align-center
     append-to-body
-    class="wo-image-preview"
+    class="wo-image-preview glass-dialog"
+    modal-class="glass-overlay-clear"
   >
     <div class="wo-image-wrap">
       <img
@@ -213,12 +254,17 @@
       />
     </div>
   </el-dialog>
+  <WordbookPicker v-model="wordbookPickerOpen" :word="wordbookPickerWord" />
 </template>
 
 <script setup>
 import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Star, StarFilled, Collection } from '@element-plus/icons-vue'
 import dictationApi from '@/api/dictation'
+import { favoriteIdsFor, syncFavorites, setFavorite } from '@/utils/favorites-store'
+import { isWordInWordbooks, syncWordbookMembers } from '@/utils/wordbook-store'
+import WordbookPicker from './WordbookPicker.vue'
 import { BREAKPOINT_CARD_DIALOG } from '@/utils/breakpoints'
 
 const props = defineProps({
@@ -357,6 +403,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (typeof window !== 'undefined') window.removeEventListener('resize', checkCardMode)
+  // 组件随路由切换被销毁（弹窗未走 onClosed）时兜底：停播 + 恢复底部导航
+  stopAudio()
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('slhub:modal-close'))
 })
 
 function formatTime(t) {
@@ -426,21 +475,31 @@ async function fetchWords() {
 }
 
 let currentAudio = null
-function playAudio(row) {
+
+// 停止当前逐词音频（关闭弹窗/卸载组件时调用，避免退出后仍在后台播放）
+function stopAudio() {
+  if (currentAudio) {
+    try { currentAudio.pause() } catch (e) { /* noop */ }
+    currentAudio = null
+  }
+}
+// 词语音频的完整可访问地址（收藏入库时也用这个，保证收藏页能直接播放）
+function audioUrlOf(row) {
   const audio = (row.audio || '').toString().trim()
-  if (!audio && !row.data_url) return
+  if (row.data_url) return row.data_url
+  if (!audio) return ''
+  if (audio.startsWith('http://') || audio.startsWith('https://') || audio.startsWith('/')) {
+    // 后端返回的已是完整可访问路径（AUDIO_URL_PREFIX），直接用作 URL
+    return audio
+  }
+  const base = import.meta.env.VITE_API_BASE || ''
+  return `${base}/api/dictation/audio/${props.subject}/${props.grade}/${props.unit}/${encodeURIComponent(audio)}`
+}
+
+function playAudio(row) {
+  const url = audioUrlOf(row)
+  if (!url) return
   try {
-    let url
-    if (row.data_url) {
-      url = row.data_url
-    } else if (audio.startsWith('http://') || audio.startsWith('https://') || audio.startsWith('/')) {
-      // 后端返回的已是完整可访问路径（AUDIO_URL_PREFIX），直接用作 URL
-      url = audio
-    } else {
-      // 纯文件名：按目录拼接音频接口
-      const base = import.meta.env.VITE_API_BASE || ''
-      url = `${base}/api/dictation/audio/${props.subject}/${props.grade}/${props.unit}/${encodeURIComponent(audio)}`
-    }
     if (currentAudio) {
       try { currentAudio.pause() } catch (e) { /* noop */ }
     }
@@ -450,6 +509,68 @@ function playAudio(row) {
   } catch (e) {
     ElMessage.warning('音频播放失败')
   }
+}
+
+// 收藏：与播放器/收藏页共享同一份状态，任一处增删这里立即同步
+const favoriteIds = computed(() => favoriteIdsFor(props.subject, props.grade, props.unit))
+const wordbookContext = computed(() => ({
+  subject: props.subject,
+  grade: props.grade,
+  unit: props.unit,
+}))
+function isFav(row) {
+  return row?.id != null && favoriteIds.value.has(Number(row.id))
+}
+function loadFavorites() {
+  return syncFavorites(props.subject, props.grade, props.unit)
+}
+async function toggleFavorite(row) {
+  if (row?.id == null) return
+  const key = Number(row.id)
+  const was = isFav(row)
+  const set = favoriteIds.value
+  if (was) set.delete(key)
+  else set.add(key) // 乐观更新
+  try {
+    await setFavorite(
+      {
+        subject: props.subject,
+        grade: props.grade,
+        unit: props.unit,
+        word_id: row.id,
+        word: row.word || '',
+        pinyin: row.pinyin || '',
+        phonetic: row.phonetic || '',
+        translation: row.translation || '',
+        audio: audioUrlOf(row),
+      },
+      !was
+    )
+    ElMessage.success(was ? '已取消收藏' : '已收藏，可在「收藏」页面查看')
+  } catch {
+    if (was) set.add(key)
+    else set.delete(key)
+    ElMessage.error('收藏操作失败，请重试')
+  }
+}
+
+// 单词本：收藏按钮旁打开选择弹窗
+const wordbookPickerOpen = ref(false)
+const wordbookPickerWord = ref(null)
+function openWordbookPicker(row) {
+  if (!row || row.id == null) return
+  wordbookPickerWord.value = {
+    subject: props.subject,
+    grade: props.grade,
+    unit: props.unit,
+    id: row.id,
+    word: row.word || '',
+    pinyin: row.pinyin || '',
+    phonetic: row.phonetic || '',
+    translation: row.translation || '',
+    audio: audioUrlOf(row),
+  }
+  wordbookPickerOpen.value = true
 }
 
 // 逐词听写结果：{ word_id: true(写对) / false(写错) }
@@ -553,6 +674,8 @@ function onOpen() {
   // 通知布局层：全屏弹窗打开，隐藏手机端底部导航，避免遮挡
   window.dispatchEvent(new CustomEvent('slhub:modal-open'))
   loadWordResults()
+  loadFavorites()
+  syncWordbookMembers(props.subject, props.grade, props.unit)
   fetchWords()
   loadImage()
 }
@@ -562,6 +685,7 @@ function tryClose() {
   visible.value = false
 }
 function onClosed() {
+  stopAudio()
   rows.value = []
   Object.keys(wordResults).forEach((k) => delete wordResults[k])
   hasImage.value = false
@@ -933,17 +1057,11 @@ function onClosed() {
 </style>
 
 <style>
-/* 弹窗背景与首页（home-glass）一致：彩色光斑 + 渐变，透出后卡片磨砂才看得出效果 */
+/* 外观走全局 .glass-dialog + .el-overlay.glass-overlay（styles/theme.css），
+   与首页 body.home-glass 同一套做法：渐变铺在视口级遮罩层，弹窗本体半透明磨砂。
+   这里不再给弹窗自己画实色渐变——那样弹窗底部（内容区以下）永远是一块不透明的色带。 */
 .word-order-dialog {
-  background:
-    radial-gradient(circle at 14% 24%, rgba(120, 110, 255, 0.42), transparent 46%),
-    radial-gradient(circle at 86% 30%, rgba(255, 130, 200, 0.34), transparent 48%),
-    radial-gradient(circle at 28% 86%, rgba(90, 200, 255, 0.32), transparent 50%),
-    radial-gradient(circle at 72% 68%, rgba(255, 200, 120, 0.24), transparent 50%),
-    /* 底层渐变跟随首页当前背景色（--bg-a/b/c 由首页/播放词实时更新），不写死 */
-    linear-gradient(135deg, var(--bg-a, #8e9cf6) 0%, var(--bg-b, #a9c8ff) 50%, var(--bg-c, #e3b8f0) 100%) !important;
   border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(31, 41, 55, 0.25);
 }
 .word-order-dialog .el-dialog__body {
   background: transparent;
@@ -1010,9 +1128,9 @@ function onClosed() {
   opacity: 1;
   box-shadow: 0 2px 8px rgba(239, 68, 68, 0.35);
 }
-/* 遮罩层透明，露出底层页面渐变；overlay 与对话框容器无内边距，弹窗全屏贴边 */
+/* 遮罩层的首页同款渐变由全局 .glass-overlay 提供（见 styles/theme.css），
+   这里只清掉内边距，让手机端弹窗全屏贴边 */
 .el-overlay.word-order-overlay {
-  background: transparent !important;
   padding: 0 !important;
 }
 .el-overlay.word-order-overlay .el-overlay-dialog {
@@ -1046,13 +1164,16 @@ function onClosed() {
     margin: 0 !important;
     width: 100vw !important;
     max-width: 100vw !important;
-    height: 100dvh !important;
-    max-height: 100dvh !important;
+    /* 不用 100vh/100dvh 写死高度：WebView 里 dvh 可能小于实际可视高度，
+       底部会露出一条与弹窗背景不同的浅色带（手势条区域看起来不透明）。
+       改由 top/bottom 拉伸铺满，磨砂玻璃才能一直铺到手势条下面。 */
+    height: auto !important;
+    max-height: none !important;
     border-radius: 0 !important;
     display: flex;
     flex-direction: column;
-    padding-top: env(safe-area-inset-top, 0);
-    padding-bottom: env(safe-area-inset-bottom, 0);
+    padding-top: var(--sat, 0px);
+    padding-bottom: var(--sab, 0px);
   }
   .word-order-dialog .el-dialog__header {
     padding: 14px 16px 8px;
@@ -1062,14 +1183,85 @@ function onClosed() {
   .word-order-dialog .el-dialog__body {
     flex: 1 1 auto;
     min-height: 0;
-    /* 全屏时取消桌面端的 84vh 高度限制与 16px 底部内边距，
-       仅保留 iPhone 安全区，避免底部残留空白 */
+    /* 全屏时取消桌面端的 84vh 高度限制与 16px 底部内边距；
+       底部安全区已由弹窗自身 padding-bottom 处理，这里不再重复留白（否则会多出一条空带） */
     max-height: none;
-    padding: 12px 0 env(safe-area-inset-bottom, 0);
+    padding: 12px 0;
     overflow-y: auto;
   }
   .word-order-overlay .el-overlay-dialog {
     padding: 0 !important;
   }
+  /* 手机卡片头：序号/词语/判定一行，收藏与单词本按钮换到第二行，避免标题被挤没 */
+  .word-order-dialog .wo-card__head {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .word-order-dialog .wo-card__idx { order: 1; }
+  .word-order-dialog .wo-card__title { order: 2; }
+  .word-order-dialog .wo-card__head .wo-result-group {
+    order: 3;
+    margin-left: 0;
+  }
+  .word-order-dialog .wo-card__head::before {
+    content: '';
+    flex-basis: 100%;
+    height: 0;
+    order: 4;
+  }
+  .word-order-dialog .wo-card__head .wo-fav-btn {
+    order: 5;
+    margin-left: auto;
+    width: 32px;
+    height: 32px;
+  }
+  .word-order-dialog .wo-card__head .wo-wordbook-btn {
+    order: 6;
+    margin-left: 8px;
+    width: 32px;
+    height: 32px;
+  }
+}
+/* 批改表格 / 手机卡片里的逐词收藏按钮（teleport 到 body，需全局样式） */
+.word-order-dialog .wo-fav-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.5);
+  -webkit-backdrop-filter: blur(10px) saturate(160%);
+  backdrop-filter: blur(10px) saturate(160%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 8px rgba(80, 70, 160, 0.16);
+  color: #8e8e93;
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.word-order-dialog .wo-fav-btn:hover {
+  transform: scale(1.08);
+}
+.word-order-dialog .wo-fav-btn.is-fav {
+  background: var(--brand, #3b6cff);
+  border-color: var(--brand, #3b6cff);
+  color: #fff;
+}
+.word-order-dialog .wo-fav-btn .el-icon {
+  font-size: 15px;
+}
+.word-order-dialog .wo-wordbook-btn {
+  margin-left: 4px;
+  color: var(--brand, #3b6cff);
+}
+.word-order-dialog .wo-wordbook-btn.is-in-wordbook {
+  background: var(--brand, #3b6cff);
+  border-color: var(--brand, #3b6cff);
+  color: #fff;
+}
+.word-order-dialog .wo-card__head .wo-fav-btn {
+  margin-left: auto;
+  flex: 0 0 auto;
 }
 </style>

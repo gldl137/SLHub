@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 品牌色：与前端 theme.css 的 brand 变量一致 -->
+    <color name="slhub_brand">#3B6CFF</color>
+    <color name="slhub_brand_dark">#2F5BE0</color>
+    <!-- 页面底色：与前端 bg 变量一致，状态栏无缝衔接 -->
+    <color name="slhub_page_bg">#F5F7FB</color>
+    <!-- 启动/连接页底色：与 bg_login_gradient 末端一致，避免冷启动断层 -->
+    <color name="slhub_login_bg">#242E40</color>
+    <color name="slhub_surface">#FFFFFF</color>
+    <color name="slhub_text">#1F2329</color>
+    <color name="slhub_text_secondary">#8A94A6</color>
+    <color name="slhub_border">#E5E9F2</color>
+</resources>

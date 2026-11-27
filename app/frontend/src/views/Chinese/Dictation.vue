@@ -10,51 +10,194 @@
           clearable
           :prefix-icon="Search"
         />
-        <el-button
-          type="primary"
-          :icon="Plus"
-          @click="addVisible = true"
-        >
-          {{ subject === 'english' ? '添加单词' : '添加词语 / 句子' }}
-        </el-button>
+        <div class="header-actions">
+          <!-- 手机端：玻璃质感透明搜索图标，点击弹出录入框（与右侧按钮同排等宽，桌面隐藏） -->
+          <button
+            class="search-toggle"
+            type="button"
+            title="搜索"
+            aria-label="搜索"
+            @click="searchDialogVisible = true"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                 stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+              <circle cx="10.8" cy="10.8" r="6.4" />
+              <path d="M15.6 15.6 20 20" />
+            </svg>
+          </button>
+          <!-- 词库导入 / 导出：语文、英语都有（格式相同，英语的 AI 提示词是英文） -->
+          <el-button :icon="Upload" :loading="importing" title="导入" @click="importVisible = true">
+            <span class="btn-text">导入</span>
+          </el-button>
+          <el-button :icon="Download" title="导出" @click="exportVisible = true">
+            <span class="btn-text">导出</span>
+          </el-button>
+          <el-button type="primary" :icon="Plus" title="添加" @click="addVisible = true">
+            <span class="btn-text">添加</span>
+          </el-button>
+          <!-- 刷新：重新拉取卡片列表 -->
+          <el-button :icon="Refresh" :loading="loading" title="刷新" @click="refreshCards">
+            <span class="btn-text btn-text--refresh">刷新</span>
+          </el-button>
+          <!-- 编辑：进入编辑模式后，卡片上的「学习 / 听写」换成「编辑 / 删除」，可多选删除；
+               顶部可对当前年级做编辑 / 删除。手机端顶栏按钮只显示图标 -->
+          <el-button
+            :icon="editMode ? Select : Edit"
+            :type="editMode ? 'primary' : ''"
+            :plain="editMode"
+            :class="{ 'is-on': editMode }"
+            :title="editMode ? '完成' : '编辑'"
+            @click="toggleEditMode"
+          >
+            <span class="btn-text">{{ editMode ? '完成' : '编辑' }}</span>
+          </el-button>
+        </div>
       </div>
-      <!-- 年级分类筛选（直接分类，无"全部"，默认选中第一个年级） -->
+      <!-- 年级分类筛选（直接分类，无"全部"，默认选中第一个年级）
+           编辑模式下每个 tab 右侧出现 ◀ ▶ 箭头，点一下移动一位 -->
       <div class="grade-tabs">
         <button
-          v-for="g in gradeList"
+          v-for="(g, gi) in gradeList"
           :key="g.id"
           class="grade-tab"
           :class="{ active: activeGrade === g.id }"
           type="button"
           @click="activeGrade = g.id"
-        >{{ g.name }}</button>
+        >
+          <span class="grade-tab-label">{{ g.name }}</span>
+          <span v-if="editMode" class="grade-tab-move">
+            <span
+              class="grade-move-btn"
+              :class="{ 'is-disabled': gi === 0 }"
+              title="前移"
+              @click.stop="moveGrade(gi, -1)"
+            >
+              <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+                <path
+                  d="M8 2 4 6l4 4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+            <span
+              class="grade-move-btn"
+              :class="{ 'is-disabled': gi === gradeList.length - 1 }"
+              title="后移"
+              @click.stop="moveGrade(gi, 1)"
+            >
+              <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+                <path
+                  d="M4 2l4 4-4 4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </span>
+          </span>
+        </button>
       </div>
     </div>
 
-    <div v-if="loading" class="loading-wrap">
+    <!-- 骨架屏只在「确实没有任何内容」时出现：科目切换 / 手动刷新都保留旧卡片，
+         否则内容区先塌陷再画浅色骨架条，切换瞬间会白闪一下 -->
+    <div v-if="loading && !silentLoading && !cards.length" class="loading-wrap">
       <el-skeleton :rows="3" animated />
     </div>
 
-    <el-empty v-else-if="!cards.length" description="暂无内容，点击右上角添加" />
+    <el-empty
+      v-else-if="!cards.length && !silentLoading"
+      description="暂无内容，点击右上角添加"
+    />
 
-    <div v-else class="card-grid">
+    <!-- 编辑模式工具栏：多选删除 + 当前年级的编辑 / 删除 -->
+    <div v-else-if="editMode" class="edit-toolbar">
+      <el-checkbox
+        class="edit-select-all"
+        :model-value="allChecked"
+        :indeterminate="someChecked"
+        @change="onToggleSelectAll"
+      >
+        全选
+      </el-checkbox>
+      <span class="edit-selected">已选 {{ selectedKeys.length }} 项</span>
+      <div class="edit-toolbar-actions">
+        <el-button
+          size="small"
+          type="danger"
+          :disabled="!selectedKeys.length"
+          @click="deleteSelected"
+        >
+          删除所选
+        </el-button>
+        <el-button size="small" :icon="Edit" :disabled="!activeGrade" @click="renameCurrentGrade">
+          编辑年级
+        </el-button>
+        <el-button
+          size="small"
+          type="danger"
+          plain
+          :disabled="!activeGrade"
+          @click="deleteCurrentGrade"
+        >
+          删除年级
+        </el-button>
+      </div>
+    </div>
+
+    <div v-if="cards.length" class="card-grid">
+      <!-- 编辑模式：只有按住左上角手柄才拖动（鼠标 / 触屏一致）；data-* 供命中检测 -->
       <unit-card
         v-for="card in cards"
         :key="card.key"
+        :data-drag-type="editMode ? 'unit' : null"
+        :data-drag-key="editMode ? card.key : null"
+        :class="{
+          'drag-source': dragState.active && dragState.key === card.key,
+          'drag-over':
+            dragState.active && dragState.overKey === card.key && dragState.key !== card.key,
+          'drag-over-before':
+            dragState.active &&
+            dragState.overKey === card.key &&
+            dragState.key !== card.key &&
+            !dragState.overAfter,
+          'drag-over-after':
+            dragState.active &&
+            dragState.overKey === card.key &&
+            dragState.key !== card.key &&
+            dragState.overAfter,
+        }"
+        :style="cardDragStyle(card)"
         :ref="(el) => setCardRef(el, card.key)"
+        @drag-start="onCardPointerDown(card, $event)"
+        @pointerdown="onCardFallbackPointerDown(card, $event)"
         :title="card.title"
         :subtitle="card.subtitle"
         :count="card.count"
         :audio-count="card.audioCount"
         :listen-count="card.listenCount"
+        :study-count="card.studyCount"
         :subject="card.subject"
         :grade="card.grade"
         :unit="card.unit"
+        :editing="editMode"
+        :selected="selectedKeys.includes(card.key)"
+        @check-status="onCardCheckStatus(card, $event)"
         @listen="openBoard(card)"
         @study="openStudy(card)"
         @edit="openEdit(card)"
         @delete="removeCard(card)"
         @order="openOrder(card)"
+        @preview="openPreview(card)"
+        @toggle-select="toggleSelect(card)"
+        @clear-study="clearStudyCount(card)"
+        @clear-listen="clearListenCount(card)"
       />
     </div>
 
@@ -66,6 +209,7 @@
       append-to-body
       class="dictation-dialog"
       modal-class="dictation-overlay"
+      @close="onBoardCloseStop"
       @opened="onBoardOpened"
       @closed="onBoardClosed"
     >
@@ -118,8 +262,12 @@
         :resume-ids="boardResumeIds"
         :filter-ids="boardFilterIds"
         :volume="boardVolume"
+        :has-prev-unit="hasPrevUnit"
+        :has-next-unit="hasNextUnit"
         @finished="onBoardFinished"
         @started="onBoardStarted"
+        @switch-unit="onSwitchUnit"
+        @study-count="onStudyCount"
       />
     </el-dialog>
 
@@ -170,6 +318,16 @@
       @changed="onEditChanged"
     />
 
+    <!-- 词语预览弹窗（只读：同一张词语表格，无工具栏 / 操作列） -->
+    <word-table-dialog
+      v-model="previewVisible"
+      :subject="previewTarget.subject"
+      :grade="previewTarget.grade"
+      :unit="previewTarget.unit"
+      :unit-name="previewTarget.name"
+      readonly
+    />
+
     <!-- 听写批改弹窗（只读，按词语 id 复现听写记录） -->
     <word-order-dialog
       v-model="orderVisible"
@@ -181,20 +339,69 @@
       :last-dictation-words="orderTarget.lastDictationWords"
       @cleared="onOrderCleared"
     />
+
+    <!-- 手机端搜索弹窗（顶栏只留图标） -->
+    <el-dialog
+      v-model="searchDialogVisible"
+      title="搜索"
+      width="min(420px, 92vw)"
+      align-center
+      append-to-body
+      @opened="mobileSearchRef?.focus()"
+    >
+      <el-input
+        ref="mobileSearchRef"
+        v-model="searchText"
+        size="large"
+        placeholder="搜索词语 / 句子 / 单元"
+        clearable
+        :prefix-icon="Search"
+      />
+      <template #footer>
+        <el-button @click="searchText = ''">清空</el-button>
+        <el-button type="primary" @click="searchDialogVisible = false">完成</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 词库导出弹窗：导出全部 / 导出模板 + 给 AI 的提示词 -->
+    <word-bank-export-dialog
+      v-model="exportVisible"
+      :loading="exporting"
+      :has-units="exportAllUnits.length > 0"
+      :unit-count="exportAllUnits.length"
+      :subject="subject"
+      @export-all="onExportAll"
+      @export-template="onExportTemplate"
+    />
+
+    <!-- 词库导入弹窗（文件与导出格式一致，科目跟随当前菜单） -->
+    <word-bank-import-dialog
+      v-model="importVisible"
+      :loading="importing"
+      :menu-name="subject === 'english' ? '英语听写' : '语文听写'"
+      :subject="subject"
+      :fallback-grade="importFallbackGrade"
+      :fallback-unit="importFallbackUnit"
+      @import="onImportConfirm"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, onBeforeUnmount, computed, watch } from 'vue'
+import { ref, reactive, onMounted, onBeforeUnmount, computed, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
-import { Plus, Search, ArrowLeft, Mute, Bell } from '@element-plus/icons-vue'
+import { Plus, Refresh, Search, ArrowLeft, Mute, Bell, Upload, Download, Edit, Select } from '@element-plus/icons-vue'
 import { ElMessageBox, ElMessage } from 'element-plus'
 import UnitCard from '@/components/UnitCard.vue'
 import DictationBoard from '@/components/DictationBoard.vue'
 import AddWordDialog from '@/components/AddWordDialog.vue'
 import WordTableDialog from '@/components/WordTableDialog.vue'
 import WordOrderDialog from '@/components/WordOrderDialog.vue'
+import WordBankExportDialog from '@/components/WordBankExportDialog.vue'
+import WordBankImportDialog from '@/components/WordBankImportDialog.vue'
 import dictationApi from '@/api/dictation'
+import { downloadText, hasNativeFileBridge } from '@/utils/download'
+import { WORD_BANK_TEMPLATE, WORD_BANK_TEMPLATE_EN } from '@/utils/wordbank-text'
 
 // 当前科目：来自路由 meta（chinese / english），语文与英语共用本页面
 const route = useRoute()
@@ -220,6 +427,8 @@ onMounted(() => document.body.classList.add('home-glass'))
 onBeforeUnmount(() => document.body.classList.remove('home-glass'))
 
 const loading = ref(false)
+// 科目切换时的静默加载标记：不发骨架屏、不清空旧卡片，避免中间态白闪
+const silentLoading = ref(false)
 const cards = ref([])
 const allCards = ref([])
 // 收集 unit-card 组件实例，用于在学习弹窗关闭后刷新"已学习"状态
@@ -232,6 +441,14 @@ const gradeList = ref([])
 const activeGrade = ref('')
 const searchText = ref('')
 const addVisible = ref(false)
+// 词库导入 / 导出（仅语文）：导出用多选卡片弹窗，导入读「同格式的单元数组文件」
+const exportVisible = ref(false)
+const exporting = ref(false)
+// 手机端搜索：顶栏只显示一个图标，点开弹窗录入
+const searchDialogVisible = ref(false)
+const mobileSearchRef = ref(null)
+const importing = ref(false)
+const importVisible = ref(false)
 
 const boardVisible = ref(false)
 const boardRef = ref(null)
@@ -257,8 +474,178 @@ const relistenMode = ref('dictation')
 const editVisible = ref(false)
 const editTarget = reactive({ grade: '', unit: '', subject: '', name: '' })
 
+// 词语预览（只读）：复用「词语管理」的表格，隐藏工具栏与操作列
+const previewVisible = ref(false)
+const previewTarget = reactive({ grade: '', unit: '', subject: '', name: '' })
+
 const orderVisible = ref(false)
 const orderTarget = reactive({ grade: '', unit: '', subject: '', name: '', lastDictationTime: '', lastDictationWords: [] })
+
+// ---------------- 编辑模式：多选删除 + 当前年级的编辑 / 删除 ----------------
+const editMode = ref(false)
+// 选中的卡片 key（形如 chinese-G0001-Y0001），仅对当前可见卡片生效
+const selectedKeys = ref([])
+const allChecked = computed(
+  () => cards.value.length > 0 && selectedKeys.value.length === cards.value.length,
+)
+const someChecked = computed(
+  () => selectedKeys.value.length > 0 && selectedKeys.value.length < cards.value.length,
+)
+// 当前年级的显示名（编辑年级弹窗的默认值）
+const currentGradeName = computed(
+  () => gradeList.value.find((g) => g.id === activeGrade.value)?.name || activeGrade.value || '',
+)
+
+function toggleEditMode() {
+  editMode.value = !editMode.value
+  // 退出编辑模式时清空选择，避免下次进入残留
+  if (!editMode.value) selectedKeys.value = []
+}
+
+function toggleSelect(card) {
+  const idx = selectedKeys.value.indexOf(card.key)
+  if (idx >= 0) selectedKeys.value.splice(idx, 1)
+  else selectedKeys.value.push(card.key)
+}
+
+// 全选 / 取消全选（“全选”只针对当前可见卡片）
+function onToggleSelectAll(val) {
+  selectedKeys.value = val ? cards.value.map((c) => c.key) : []
+}
+
+// 卡片列表变化（切年级 / 搜索 / 刷新）后清理已不可见的选中项
+watch(cards, () => {
+  if (!selectedKeys.value.length) return
+  const visible = new Set(cards.value.map((c) => c.key))
+  selectedKeys.value = selectedKeys.value.filter((k) => visible.has(k))
+})
+
+// 批量删除所选单元（每个单元下的词语一并删除）
+async function deleteSelected() {
+  const targets = cards.value.filter((c) => selectedKeys.value.includes(c.key))
+  if (!targets.length) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除所选 ${targets.length} 个单元？这些单元下的所有词语将一并删除。`,
+      '批量删除',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  let done = 0
+  for (const card of targets) {
+    try {
+      await dictationApi.deleteUnit({
+        subject: card.subject,
+        grade: card.grade,
+        unit: card.unit,
+      })
+      done += 1
+    } catch {
+      /* 单个失败不阻断其余删除 */
+    }
+  }
+  if (done) ElMessage.success(`已删除 ${done} 个单元`)
+  if (done < targets.length) ElMessage.error(`${targets.length - done} 个单元删除失败`)
+  selectedKeys.value = []
+  await loadCards()
+}
+
+// 编辑当前年级名称：与其它年级同名时，询问「合并 / 仅重命名」
+async function renameCurrentGrade() {
+  const grade = activeGrade.value
+  if (!grade) return
+  let input
+  try {
+    const res = await ElMessageBox.prompt('请输入新的年级名称', '编辑年级', {
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+      inputValue: currentGradeName.value,
+      inputValidator: (v) => (!!(v || '').trim() || '年级名称不能为空'),
+    })
+    input = (res?.value || '').trim()
+  } catch {
+    return
+  }
+  if (!input) return
+
+  // 同名检测：与其它年级的显示名相同 → 弹窗询问是否合并
+  const dup = gradeList.value.find(
+    (g) => g.id !== grade && String(g.name || g.id).trim() === input,
+  )
+  if (dup) {
+    let action = 'merge'
+    try {
+      await ElMessageBox.confirm(
+        `已存在同名年级「${dup.name}」，是否合并到该年级？合并后「${currentGradeName.value}」`
+          + `下的单元会全部并入「${dup.name}」，本年级将被删除。`,
+        '年级同名',
+        {
+          type: 'warning',
+          confirmButtonText: '合并',
+          cancelButtonText: '仅重命名',
+          distinguishCancelAndClose: true,
+        },
+      )
+    } catch (e) {
+      // 点「仅重命名」继续改名；点右上角关闭 / ESC 则中止
+      if (e !== 'cancel') return
+      action = 'rename'
+    }
+    if (action === 'merge') {
+      try {
+        const res = await dictationApi.mergeGrade({
+          subject: subject.value,
+          from_grade: grade,
+          to_grade: dup.id,
+        })
+        ElMessage.success(
+          `已合并到「${dup.name}」` + (res?.moved != null ? `，迁移 ${res.moved} 个单元` : ''),
+        )
+        selectedKeys.value = []
+        activeGrade.value = dup.id
+        await loadCards()
+      } catch (e) {
+        ElMessage.error('合并失败：' + apiErrorText(e))
+      }
+      return
+    }
+  }
+
+  try {
+    await dictationApi.renameGrade({ subject: subject.value, grade, name: input })
+    ElMessage.success('已重命名')
+    await loadCards()
+  } catch (e) {
+    ElMessage.error('重命名失败：' + apiErrorText(e))
+  }
+}
+
+// 删除当前年级（其下所有单元与词语一并删除）
+async function deleteCurrentGrade() {
+  const grade = activeGrade.value
+  if (!grade) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除年级「${currentGradeName.value}」？该年级下所有单元与词语将一并删除。`,
+      '删除年级',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await dictationApi.deleteGrade({ subject: subject.value, grade })
+    ElMessage.success('已删除年级')
+    selectedKeys.value = []
+    // 置空后由 loadCards 自动选中剩余年级中的第一个
+    activeGrade.value = ''
+    await loadCards()
+  } catch (e) {
+    ElMessage.error('删除失败：' + apiErrorText(e))
+  }
+}
 
 async function loadCards() {
   loading.value = true
@@ -280,17 +667,19 @@ async function loadCards() {
             count: u.count || 0,
             audioCount: u.audioCount != null ? u.audioCount : 0,
             listenCount: u.listenCount || 0,
+            studyCount: u.studyCount || 0,
+            // 听写判定状态：'' 未判定 / 'pass' 合格 / 'fail' 重听（合格卡片排到列表后面）
+            checkStatus: u.checkStatus || '',
             lastDictationTime: u.lastDictationTime || '',
             lastDictationWords: u.lastDictationWords || [],
           })
         }
       }
     }
-    // 严格按文件夹（单元 id，如 Y0001）排序，不按名称排
-    list.sort((a, b) => {
-      if (a.grade !== b.grade) return a.grade.localeCompare(b.grade)
-      return a.unit.localeCompare(b.unit)
-    })
+    // 顺序完全采用后端返回：年级按 grades.sort_order、单元按 units.sort_order
+    // （后端 list_units_with_stats 已是 ORDER BY sort_order, unit_id）。
+    // 这里千万不能再按 unit_id / 名称重排一遍，否则编辑模式拖拽排序保存成功后
+    // 一刷新就还原，表现为「拖了没反应」。
     allCards.value = list
     // 年级分类：仅显示当前科目下实际有单元的年级（无卡片的空年级不显示）
     const grades = data[subject.value] || []
@@ -302,6 +691,16 @@ async function loadCards() {
     applyGradeFilter()
   } finally {
     loading.value = false
+  }
+}
+
+// 刷新按钮：重新拉取卡片列表（保留当前年级筛选与搜索词）
+async function refreshCards() {
+  try {
+    await loadCards()
+    ElMessage.success('已刷新')
+  } catch (e) {
+    ElMessage.error('刷新失败：' + (e?.message || '请稍后再试'))
   }
 }
 
@@ -322,19 +721,170 @@ function applyGradeFilter() {
       (c) => c.subject === subject.value && !!activeGrade.value && c.grade === activeGrade.value,
     )
   }
-  cards.value = list
+  cards.value = applyPassLast(list)
 }
 
-// 切换年级分类或输入搜索词时实时过滤
+// 「合格」的卡片排到列表后面：判定为 pass 说明该单元听写已完成，
+// 后续重点关注还没合格的单元。稳定排序（保持各自原有相对顺序）。
+// 注意：编辑模式也照样排序，否则「点编辑顺序就跳一下」会很突兀；
+// 代价是合格卡片只能是最后几个之间互相调整。
+function applyPassLast(list) {
+  const normal = []
+  const passed = []
+  for (const c of list) {
+    if (c.checkStatus === 'pass') passed.push(c)
+    else normal.push(c)
+  }
+  return passed.length ? normal.concat(passed) : list
+}
+
+// 卡片判定状态变化（合格 / 重听）：写回卡片数据并立即重排，
+// 判定完一关闭弹窗，合格的那张卡就落到列表后面，无需手动刷新
+function onCardCheckStatus(card, status) {
+  if (!card) return
+  const next = status || ''
+  if (card.checkStatus === next) return
+  card.checkStatus = next
+  applyGradeFilter()
+}
+
+// 切换年级分类或输入搜索词时实时过滤（排序规则与编辑模式无关，进出编辑模式顺序不变）
 watch([activeGrade, searchText], applyGradeFilter)
 
 // 语文/英语共用本组件（vue-router 会复用实例，onMounted 不重跑），
-// 切换科目时必须主动重置筛选态并重新加载，否则会残留上一科目的卡片。
+// 切换科目时必须主动重新加载，否则会残留上一科目的卡片。
+// 这里刻意「不」提前清空 activeGrade / cards：置空会让列表先塌陷成空态，
+// 紧接着 loading 又把骨架屏画出来（浅色骨架条一闪而过），
+// 所以改为静默加载——旧卡片保持到新数据返回，由 loadCards 内部校验年级归属并重算列表。
 watch(subject, async () => {
-  activeGrade.value = ''
   searchText.value = ''
-  await loadCards()
+  editMode.value = false
+  selectedKeys.value = []
+  silentLoading.value = true
+  try {
+    await loadCards()
+  } catch (e) {
+    // 兜住异常：否则会变成未捕获的 Promise 拒绝（控制台红字 + 静默无提示）
+    ElMessage.error('加载失败：' + apiErrorText(e))
+  } finally {
+    silentLoading.value = false
+    // 兜底：加载失败时旧卡片可能还属于上一科目，清掉避免与当前菜单不一致
+    if (cards.value.some((c) => c.subject !== subject.value)) cards.value = []
+  }
 })
+
+// ---------------- 词库导出（语文） ----------------
+// 「导出全部」= 当前菜单（语文）所有年级下所有卡片，不受当前筛选 / 搜索影响
+const exportAllUnits = computed(() =>
+  allCards.value
+    .filter((c) => c.subject === subject.value)
+    .map((c) => ({ grade: c.grade, unit: c.unit })),
+)
+
+// 当前菜单名（语文 / 英语），用于导出文件名，避免两个菜单的文件混在一起
+const menuLabel = computed(() => (subject.value === 'english' ? '英语' : '语文'))
+
+function stamp() {
+  const d = new Date()
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`
+}
+
+function exportFileName() {
+  // 纯文本格式（年级 / 单元 / 词语行），所以用 .txt
+  return `SLHub-${menuLabel.value}词库-${stamp()}.txt`
+}
+
+// 导出接口用 responseType:'text'，出错时 response.data 是 JSON 字符串，这里统一取出 detail
+function apiErrorText(e, fallback = '请稍后再试') {
+  const data = e?.response?.data
+  if (typeof data === 'string' && data) {
+    try {
+      const parsed = JSON.parse(data)
+      if (parsed?.detail) return String(parsed.detail)
+    } catch {
+      return data.slice(0, 120)
+    }
+  }
+  if (data?.detail) return String(data.detail)
+  return e?.message || fallback
+}
+
+async function onExportAll() {
+  const units = exportAllUnits.value
+  if (!units.length) return
+  exporting.value = true
+  try {
+    const text = await dictationApi.exportWordBank({ subject: subject.value, units })
+    // 防御：旧版后端会把 JSON 当文本返回，这里拦一下，避免下载到格式不对的文件
+    if (/^\s*[{[]/.test(text)) {
+      throw new Error('后端版本较旧（导出的是 JSON），请更新后端后重试')
+    }
+    exportVisible.value = false
+    // APK 内弹原生「保存到」对话框；浏览器（Chrome/Edge）弹「另存为」对话框，都能选文件夹
+    const saved = await downloadText(exportFileName(), text, 'text/plain;charset=utf-8')
+    // APK 内保存结果由原生 Toast 提示，这里不重复弹
+    if (saved && !hasNativeFileBridge()) {
+      ElMessage.success(`已导出 ${units.length} 个卡片的全部词语`)
+    }
+  } catch (e) {
+    ElMessage.error('导出失败：' + apiErrorText(e))
+  } finally {
+    exporting.value = false
+  }
+}
+
+// 导出模板：只下载格式示例，用来让 AI 按同样格式生成（文件名带当前菜单，英语用英文模板）
+async function onExportTemplate() {
+  exportVisible.value = false
+  const tpl = subject.value === 'english' ? WORD_BANK_TEMPLATE_EN : WORD_BANK_TEMPLATE
+  const saved = await downloadText(
+    `SLHub-${menuLabel.value}词库模板.txt`,
+    tpl,
+    'text/plain;charset=utf-8',
+  )
+  if (saved && !hasNativeFileBridge()) {
+    ElMessage.success(`已导出「${menuLabel.value}」词库模板，可交给 AI 按此格式生成`)
+  }
+}
+
+// ---------------- 词库导入（语文） ----------------
+// 文件格式与导出完全一致（单元数组，年级 / 卡片名都写在文件里），科目跟随当前菜单；
+// 若文件只是纯词语数组，则落到「当前年级的第一个卡片」上（兜底）。
+const importFallbackGrade = computed(() => activeGrade.value || gradeList.value[0]?.id || '')
+const importFallbackUnit = computed(() => {
+  const grade = importFallbackGrade.value
+  const card = allCards.value.find((c) => c.subject === subject.value && c.grade === grade)
+  return card?.title || '未命名单元'
+})
+
+async function onImportConfirm(payload) {
+  const units = payload?.units || []
+  if (!units.length) return
+  importing.value = true
+  try {
+    const res = await dictationApi.importWordBank({ subject: subject.value, units })
+    const added = res?.added || 0
+    const skipped = res?.skipped || 0
+    const created = res?.created_units || 0
+    ElMessage.success(
+      `导入完成：新增 ${added} 个词语`
+        + (created ? `，新建 ${created} 个卡片` : '')
+        + (skipped ? `，跳过重复 ${skipped} 个` : ''),
+    )
+    importVisible.value = false
+    await loadCards()
+    // 定位到导入的年级，方便立刻看到新卡片
+    const targetGrade = res?.grades?.[0] || units[0]?.grade || ''
+    if (targetGrade && gradeList.value.some((g) => g.id === targetGrade)) {
+      activeGrade.value = targetGrade
+    }
+  } catch (e) {
+    ElMessage.error('导入失败：' + apiErrorText(e))
+  } finally {
+    importing.value = false
+  }
+}
 
 async function openBoard(card) {
   active.grade = card.grade
@@ -509,6 +1059,285 @@ function onBoardOpened() {
   boardRef.value?.load()
 }
 
+// 学习界面顶部「上一组 / 下一组」：同年级下的单元卡片顺序列表与相邻可用性
+const unitSiblings = computed(() => {
+  const list = allCards.value.filter(
+    (c) => c.subject === active.subject && c.grade === active.grade,
+  )
+  return { list, idx: list.findIndex((c) => c.unit === active.unit) }
+})
+const hasPrevUnit = computed(() => unitSiblings.value.idx > 0)
+const hasNextUnit = computed(() => {
+  const { list, idx } = unitSiblings.value
+  return idx >= 0 && idx < list.length - 1
+})
+
+// 切到相邻单元卡片：更新 active 后让播放器重新加载该单元的词
+async function onSwitchUnit(delta) {
+  const { list, idx } = unitSiblings.value
+  const next = list[idx + delta]
+  if (idx < 0 || !next) return
+  active.grade = next.grade
+  active.unit = next.unit
+  active.subject = next.subject
+  active.key = next.key
+  boardResumeIds.value = []
+  boardFilterIds.value = null
+  boardTitle.value = `${next.subtitle} · ${next.title} ${active.mode === 'study' ? '学习' : '听写'}`
+  await nextTick()
+  boardRef.value?.load?.()
+}
+
+// ---------------- 编辑模式：卡片拖动排序（Pointer Events） ----------------
+// 唯一入口是卡片左上角的拖动手柄（UnitCard 内部 @pointerdown 后 emit('drag-start')），
+// 鼠标与触屏行为一致：按卡片其余位置既不拖动也不选中，避免和多选手势互相抢。
+// 拖动中源卡片跟随指针位移，落点用 elementsFromPoint 命中目标卡片，松手整表保存顺序。
+const dragState = reactive({
+  active: false,
+  key: '',
+  overKey: '',
+  // 落点是在目标卡片之后（true）还是之前（false）
+  overAfter: false,
+  sx: 0,
+  sy: 0,
+  dx: 0,
+  dy: 0,
+  pointerId: null,
+})
+
+// 源卡片跟随指针的位移（拖动中才有）
+// pointer-events: none 很关键：源卡片跟着指针走，若不穿透，elementFromPoint
+// 永远命中源卡片自己，落点算不出来，松手就不重排（表现为「拖了没反应」）
+function cardDragStyle(card) {
+  if (!dragState.active || dragState.key !== card.key) return null
+  return {
+    transform: `translate(${dragState.dx}px, ${dragState.dy}px) scale(0.97)`,
+    zIndex: 6,
+    cursor: 'grabbing',
+    pointerEvents: 'none',
+  }
+}
+
+// 拖动期间的指针监听：挂在 document 捕获阶段。
+// 不依赖 setPointerCapture（个别内核在元素 pointer-events:none 后会丢捕获事件），
+// 也不怕卡片内任何元素 stopPropagation —— 捕获阶段最先经过 document，必然收得到。
+const DRAG_LISTEN_OPTS = { passive: false, capture: true }
+
+// 摘掉拖动期间挂在 document 上的三个监听（必须与 add 时的 options 完全一致）
+function stopDragListeners() {
+  document.removeEventListener('pointermove', onDragMove, DRAG_LISTEN_OPTS)
+  document.removeEventListener('pointerup', onDragEnd, DRAG_LISTEN_OPTS)
+  document.removeEventListener('pointercancel', onDragEnd, DRAG_LISTEN_OPTS)
+}
+
+// 兜底入口：UnitCard 的手柄 emit 万一没生效，卡片根的 pointerdown 仍能兜住。
+// 只有按在 .drag-handle 上才继续，卡片其余位置直接返回（不拖动、也不选中）。
+function onCardFallbackPointerDown(card, ev) {
+  if (!editMode.value) return
+  const target = ev.target
+  if (!target || !target.closest || !target.closest('.drag-handle')) return
+  onCardPointerDown(card, ev)
+}
+
+// 由 UnitCard 的拖动手柄 emit('drag-start') 调用：能走到这里就说明是从手柄按下的
+function onCardPointerDown(card, ev) {
+  if (!editMode.value) return
+  if (ev.pointerType === 'mouse' && ev.button !== 0) return
+
+  dragState.key = card.key
+  dragState.overKey = ''
+  dragState.overAfter = false
+  dragState.active = false
+  dragState.sx = ev.clientX
+  dragState.sy = ev.clientY
+  dragState.dx = 0
+  dragState.dy = 0
+  dragState.pointerId = ev.pointerId
+  document.addEventListener('pointermove', onDragMove, DRAG_LISTEN_OPTS)
+  document.addEventListener('pointerup', onDragEnd, DRAG_LISTEN_OPTS)
+  document.addEventListener('pointercancel', onDragEnd, DRAG_LISTEN_OPTS)
+}
+
+// 卸载时摘掉可能还挂着的拖动监听（例如拖到一半切走页面），避免回调泄漏
+onBeforeUnmount(stopDragListeners)
+
+function onDragMove(ev) {
+  if (dragState.pointerId != null && ev.pointerId !== dragState.pointerId) return
+  const dx = ev.clientX - dragState.sx
+  const dy = ev.clientY - dragState.sy
+  if (!dragState.active) {
+    // 超过 6px 才算拖动，避免按下手柄时的一点点抖动就整卡位移
+    if (Math.hypot(dx, dy) < 6) return
+    dragState.active = true
+    document.body.classList.add('sorting-active')
+  }
+  ev.preventDefault()
+  dragState.dx = dx
+  dragState.dy = dy
+  // 拖到视口上下边缘时自动滚动，长列表也能拖到屏幕外的位置。
+  // 首页的滚动发生在 .main-inner（overflow-y:auto）里而不是 window 上，
+  // 只滚 window 的话拖到边缘毫无反应，所以优先滚内容区容器。
+  const edge = 90
+  const scroller = document.querySelector('.main-inner')
+  const scrollTarget =
+    scroller && scroller.scrollHeight > scroller.clientHeight ? scroller : window
+  if (ev.clientY < edge) scrollTarget.scrollBy(0, -14)
+  else if (ev.clientY > window.innerHeight - edge) scrollTarget.scrollBy(0, 14)
+  // 命中目标卡片（逐层穿透，排除源卡片自身；源卡片已 pointer-events:none）
+  const stack =
+    typeof document.elementsFromPoint === 'function'
+      ? document.elementsFromPoint(ev.clientX, ev.clientY)
+      : [document.elementFromPoint(ev.clientX, ev.clientY)]
+  let holder = null
+  for (const node of stack) {
+    const candidate = node && node.closest ? node.closest('[data-drag-type]') : null
+    if (
+      candidate &&
+      candidate.dataset.dragType === 'unit' &&
+      candidate.dataset.dragKey !== dragState.key
+    ) {
+      holder = candidate
+      break
+    }
+  }
+  if (holder) {
+    dragState.overKey = holder.dataset.dragKey
+    // 落点在目标卡片的前半还是后半：同排看左右，不同排看上下
+    const rect = holder.getBoundingClientRect()
+    const midY = rect.top + rect.height / 2
+    const sameRow = Math.abs(ev.clientY - midY) < rect.height / 4
+    dragState.overAfter = sameRow
+      ? ev.clientX > rect.left + rect.width / 2
+      : ev.clientY > midY
+  } else {
+    dragState.overKey = ''
+  }
+}
+
+async function onDragEnd(ev) {
+  stopDragListeners()
+  const { active, key, overKey, overAfter, pointerId } = dragState
+  // 先无条件复位状态：多指场景下不匹配的 pointerup 也不能留下「半拖动」
+  // （active 卡在 true、body 停在 grabbing 光标），否则下一次拖动会带着旧位移
+  dragState.active = false
+  dragState.overKey = ''
+  dragState.overAfter = false
+  dragState.key = ''
+  dragState.dx = 0
+  dragState.dy = 0
+  dragState.pointerId = null
+  document.body.classList.remove('sorting-active')
+  if (ev && pointerId != null && ev.pointerId !== pointerId) return
+  if (!active || !overKey || overKey === key) return
+  await reorderUnits(key, overKey, overAfter)
+}
+
+// 年级排序（箭头）：把第 index 个年级前移 / 后移一位后保存
+async function moveGrade(index, delta) {
+  const ids = gradeList.value.map((g) => g.id)
+  const to = index + delta
+  if (index < 0 || to < 0 || to >= ids.length) return
+  ids.splice(to, 0, ids.splice(index, 1)[0])
+  try {
+    await dictationApi.reorderGrades({ subject: subject.value, order: ids })
+    await loadCards()
+  } catch (e) {
+    ElMessage.error('年级排序失败：' + apiErrorText(e))
+  }
+}
+
+// 单元排序：把源卡片插到目标卡片之前 / 之后（after=true 表示之后），只存当前年级
+async function reorderUnits(fromKey, toKey, after = false) {
+  // 搜索态是跨年级的混合列表，顺序无意义
+  if ((searchText.value || '').trim()) {
+    ElMessage.info('搜索状态下不能调整顺序，请先清空搜索')
+    return
+  }
+  if (!activeGrade.value) return
+  const fromCard = cards.value.find((c) => c.key === fromKey)
+  const toCard = cards.value.find((c) => c.key === toKey)
+  if (!fromCard || !toCard || fromCard.unit === toCard.unit) return
+  const units = cards.value.map((c) => c.unit)
+  units.splice(units.indexOf(fromCard.unit), 1)
+  let to = units.indexOf(toCard.unit)
+  if (to < 0) return
+  if (after) to += 1
+  units.splice(to, 0, fromCard.unit)
+  try {
+    await dictationApi.reorderUnits({
+      subject: subject.value,
+      grade: activeGrade.value,
+      order: units,
+    })
+    await loadCards()
+  } catch (e) {
+    ElMessage.error('单元排序失败：' + apiErrorText(e))
+  }
+}
+
+// 编辑模式卡片按钮：清除学习次数（只把计数清零，不动掌握词语）
+async function clearStudyCount(card) {
+  try {
+    await ElMessageBox.confirm(
+      `确定将「${card.title}」的学习次数清零？已掌握的词语不会被清除。`,
+      '清除学习次数',
+      { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await dictationApi.clearStudy({
+      subject: card.subject,
+      grade: card.grade,
+      unit: card.unit,
+    })
+    // 通知卡片刷新「已学习」按钮状态（掌握记录已清空）
+    window.dispatchEvent(new CustomEvent('slhub:mastered-changed'))
+    ElMessage.success('已清除学习次数')
+    await loadCards()
+  } catch (e) {
+    ElMessage.error('清除失败：' + apiErrorText(e))
+  }
+}
+
+// 编辑模式卡片按钮：清除听写次数（次数归零 + 清空最近听写记录 / 检查状态）
+async function clearListenCount(card) {
+  try {
+    await ElMessageBox.confirm(
+      `确定清除「${card.title}」的听写次数？最近听写时间与记录会一并清除。`,
+      '清除听写次数',
+      { type: 'warning', confirmButtonText: '清除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await dictationApi.resetDictation({
+      subject: card.subject,
+      grade: card.grade,
+      unit: card.unit,
+    })
+    window.dispatchEvent(new CustomEvent('slhub:check-changed', { detail: {} }))
+    ElMessage.success('已清除听写次数')
+    await loadCards()
+  } catch (e) {
+    ElMessage.error('清除失败：' + apiErrorText(e))
+  }
+}
+
+// 后端判定「全部掌握」并把学习次数 +1 后，直接更新对应单元卡片
+function onStudyCount(times) {
+  const item = allCards.value.find((c) => c.key === active.key)
+  if (item) item.studyCount = Number(times) || 0
+}
+
+// 关闭播放界面瞬间停掉音频/朗读/计时：播放弹窗不是 destroy-on-close，组件不会卸载，
+// 不在关闭时主动暂停的话，退出后音乐会一直在后台播放
+function onBoardCloseStop() {
+  boardRef.value?.pause?.()
+}
+
 // 学习模式：弹出听写界面，但词语常显、不自动报、需手动点读
 async function openStudy(card) {
   active.grade = card.grade
@@ -536,19 +1365,20 @@ async function openStudy(card) {
   boardVisible.value = true
 }
 
-// 首次播放即记录一次（+1 次数 + 存词序）：仅听写模式记录，使听写按钮变"待检"。
+// 首次播放即记录一次（+1 次数）：仅听写模式记录，使听写按钮变"待检"。
 // 学习/重学（study）与 edit（词语管理）模式不记录听写次数，按钮状态不受影响。
-async function recordOnce(words) {
+// 注意：这里不传词序。词序由「关闭弹窗时的播放顺序回写」统一维护，
+// 若在这里传单个词 id，会把 words 列覆盖成只有 1 个词，
+// 导致「已听写过的词语排到后面」判定用的 heard 列表严重不全。
+async function recordOnce() {
   if (active.mode === 'study' || active.mode === 'edit') return
   const card = cards.value.find((c) => c.key === active.key)
   if (!card) return
-  const payload = Array.isArray(words) ? words : null
   try {
     const res = await dictationApi.recordDictation({
       subject: card.subject,
       grade: card.grade,
       unit: card.unit,
-      words: payload,
     })
     if (res && res.times != null) {
       card.listenCount = res.times
@@ -568,7 +1398,7 @@ function onBoardFinished() {}
 // 首次真正播放一个词时触发。两种模式的播放各自只控制各自的按钮（写死分离）：
 //  - 听写模式：记一次听写次数，仅听写按钮变"待检"（recordOnce 内部仅 dictation 记录）
 //  - 学习/重学模式：派发 study-started 事件，仅学习按钮进入"学习中"，绝不碰听写按钮
-function onBoardStarted(firstWordId) {
+function onBoardStarted() {
   if (active.mode === 'study') {
     const card = cards.value.find((c) => c.key === active.key)
     if (card) {
@@ -579,7 +1409,7 @@ function onBoardStarted(firstWordId) {
       )
     }
   } else {
-    recordOnce(firstWordId != null ? [firstWordId] : [])
+    recordOnce()
   }
 }
 
@@ -626,6 +1456,15 @@ function openEdit(card) {
   editTarget.subject = card.subject
   editTarget.name = card.title
   editVisible.value = true
+}
+
+// 预览：只读展示该单元全部词语（与「词语管理」同一张表格，无操作栏）
+function openPreview(card) {
+  previewTarget.grade = card.grade
+  previewTarget.unit = card.unit
+  previewTarget.subject = card.subject
+  previewTarget.name = card.title
+  previewVisible.value = true
 }
 
 function openOrder(card) {
@@ -843,6 +1682,47 @@ onBeforeUnmount(() => {
 .header-top .el-button {
   flex: none;
 }
+/* 顶栏右侧动作区：导入 / 导出 / 添加 统一尺寸、间距与圆角 */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+}
+.header-actions .el-button {
+  margin-left: 0;
+  height: 40px;
+  border-radius: 12px;
+}
+/* 手机端专用的搜索图标按钮（透明玻璃圆形），桌面隐藏 */
+.search-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.22);
+  -webkit-backdrop-filter: blur(16px) saturate(180%);
+  backdrop-filter: blur(16px) saturate(180%);
+  color: rgba(17, 24, 39, 0.78);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.2s ease, transform 0.15s ease;
+}
+.search-toggle:active {
+  background: rgba(255, 255, 255, 0.38);
+  transform: scale(0.94);
+}
+.search-toggle svg {
+  display: block;
+}
+
 .page-title {
   margin: 0;
   font-size: 22px;
@@ -855,13 +1735,23 @@ onBeforeUnmount(() => {
   font-size: 13px;
   color: #909399;
 }
-/* 年级分类标签 */
+/* 年级分类标签：一行放不下就换行（不横向挤压/溢出） */
 .grade-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+  width: 100%;
+  min-width: 0;
+  overflow: visible;
 }
 .grade-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  /* 允许收缩但不能撑破容器：放不下时由 flex-wrap 换行 */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   padding: 7px 18px;
   border: none;
   border-radius: 20px;
@@ -887,8 +1777,125 @@ onBeforeUnmount(() => {
   background: linear-gradient(180deg, #5db1ff 0%, #3a8ee6 100%);
   box-shadow: 0 4px 12px rgba(64, 158, 255, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
+/* 编辑模式：年级用 ◀ ▶ 箭头排序，单元卡片仍可拖动排序 */
+.grade-tab-label {
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.grade-tab-move {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 2px;
+}
+.grade-move-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.08);
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+.grade-move-btn:hover {
+  background: rgba(0, 0, 0, 0.18);
+}
+/* 选中态是蓝底白字，箭头底色反相才看得清 */
+.grade-tab.active .grade-move-btn {
+  background: rgba(255, 255, 255, 0.24);
+}
+.grade-tab.active .grade-move-btn:hover {
+  background: rgba(255, 255, 255, 0.4);
+}
+.grade-move-btn.is-disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.grade-move-btn.is-disabled:hover {
+  background: rgba(0, 0, 0, 0.08);
+}
+.grade-tab.active .grade-move-btn.is-disabled:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* 单元卡片拖动排序的视觉反馈：拖动中的卡片跟随指针（内联 transform），
+   这里关掉过渡，避免跟随有延迟 */
+.unit-card.drag-source {
+  opacity: 0.92;
+  transition: none;
+  box-shadow: 0 18px 40px rgba(59, 108, 255, 0.28), 0 0 0 2px rgba(99, 102, 241, 0.45);
+  cursor: grabbing;
+}
+.unit-card.drag-over {
+  outline: 2px dashed #6366f1;
+  outline-offset: 3px;
+}
+/* 插入位置提示线：插到目标卡片之前 / 之后 */
+.unit-card.drag-over-before::after,
+.unit-card.drag-over-after::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  height: 3px;
+  border-radius: 2px;
+  background: #6366f1;
+}
+.unit-card.drag-over-before::after {
+  top: 3px;
+}
+.unit-card.drag-over-after::after {
+  bottom: 3px;
+}
+:global(body.sorting-active) {
+  cursor: grabbing;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .loading-wrap {
   padding: 20px;
+}
+/* 编辑模式工具栏：全选 / 已选数量 / 批量与年级操作 */
+.edit-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.55);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  backdrop-filter: blur(18px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 8px 22px rgba(80, 70, 160, 0.14);
+}
+.edit-toolbar .edit-select-all {
+  flex: none;
+  height: 24px;
+}
+.edit-toolbar .edit-selected {
+  flex: none;
+  font-size: 13px;
+  color: var(--text-secondary, #6b7280);
+}
+.edit-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.edit-toolbar-actions .el-button {
+  margin-left: 0;
+  border-radius: 10px;
 }
 .card-grid {
   display: grid;
@@ -920,27 +1927,125 @@ onBeforeUnmount(() => {
     align-items: center;
     gap: 10px;
   }
+  /* 手机端：搜索框收起为图标，点击弹出录入框 */
   .search-input {
-    flex: 1;
-    width: auto;
-    max-width: none;
-    margin: 0;
+    display: none;
   }
-  .header-top .el-button {
-    flex: none;
+  .search-toggle {
+    display: inline-flex;
+  }
+  /* 手机端：搜索与顶栏按钮都只用图标（导入 / 导出 / 添加 / 刷新 / 编辑 隐藏文字） */
+  .header-actions {
+    /* 占满搜索图标右侧的剩余宽度，按钮随屏宽自适应 */
+    flex: 1 1 auto;
+    gap: 6px;
+    margin-left: auto;
+    min-width: 0;
+  }
+  .header-actions .el-button {
+    /* 图标按钮等分可用宽度：窄屏不挤、宽屏自动变宽 */
+    flex: 1 1 0;
+    width: auto;
+    min-width: 34px;
+    height: 34px;
+    padding: 0;
+    margin-left: 0;
+    border-radius: 10px;
+    font-size: 16px;
+    justify-content: center;
+  }
+  /* 隐藏按钮文字，只留图标（slot 内的按钮文案） */
+  .header-actions .btn-text {
+    display: none;
+  }
+  /* 顶栏图标按钮与搜索按钮统一样式：同圆角、同玻璃质感、同按下反馈 */
+  .header-actions .el-button,
+  .search-toggle {
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    background: rgba(255, 255, 255, 0.22);
+    -webkit-backdrop-filter: blur(16px) saturate(180%);
+    backdrop-filter: blur(16px) saturate(180%);
+    color: rgba(17, 24, 39, 0.78);
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+    transition: background 0.2s ease, transform 0.15s ease;
+  }
+  .header-actions .el-button:hover,
+  .search-toggle:hover {
+    background: rgba(255, 255, 255, 0.32);
+    color: rgba(17, 24, 39, 0.92);
+  }
+  .header-actions .el-button:active,
+  .search-toggle:active {
+    background: rgba(255, 255, 255, 0.38);
+    transform: scale(0.94);
+  }
+  /* 编辑模式激活：图标用主色，便于一眼看出当前处于编辑态 */
+  .header-actions .el-button.is-on {
+    color: #2563eb;
+    background: rgba(255, 255, 255, 0.42);
+  }
+  /* 文字隐藏后图标居中，去掉图标与文字的间距 */
+  .header-actions .el-button :deep(span) {
+    margin-left: 0;
+  }
+  /* 搜索按钮与右侧图标按钮同排等宽（同在 header-actions 内按 flex 等分） */
+  .search-toggle {
+    flex: 1 1 0;
+    width: auto;
+    height: 34px;
+    min-width: 34px;
+    padding: 0;
+    margin-left: 0;
+    border-radius: 10px;
+    justify-content: center;
   }
   .page-title {
     font-size: 19px;
+  }
+  /* 手机端：年级标签一行放不下就换行，尺寸收紧，避免挤压/溢出 */
+  .grade-tabs {
+    gap: 8px;
+    row-gap: 8px;
+  }
+  .grade-tab {
+    padding: 6px 14px;
+    font-size: 13px;
+    gap: 5px;
+    max-width: 100%;
+  }
+  /* 编辑模式的排序箭头在手机上缩小，避免单个 tab 占满整行 */
+  .grade-move-btn {
+    width: 16px;
+    height: 16px;
   }
   .card-grid {
     grid-template-columns: 1fr;
     gap: 14px;
   }
+  /* 手机端：工具栏两行布局（全选 + 已选 一行，操作按钮占满下一行） */
+  .edit-toolbar {
+    gap: 10px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+  }
+  .edit-toolbar-actions {
+    width: 100%;
+    margin-left: 0;
+    gap: 6px;
+  }
+  .edit-toolbar-actions .el-button {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0 8px;
+    font-size: 13px;
+  }
   .unit-card {
     text-align: center;
   }
-  .unit-card .card-top {
-    justify-items: center;
+  /* 卡片头（科目 · 年级 / 单元名）与电脑端一致左对齐
+     （card-top 在 UnitCard 子组件内部，scoped 样式必须 :deep 才能命中） */
+  .unit-card :deep(.card-top) {
+    text-align: left;
   }
   .unit-card .card-progress {
     justify-content: center;
@@ -949,7 +2054,9 @@ onBeforeUnmount(() => {
     justify-content: center;
   }
   .dictation-page {
-    padding: 16px 10px 4px;
+    /* 沉浸式：本页 .el-main 的 padding 被清成 0（背景光斑要铺满），
+       安全区改在这里让位：顶部让出状态栏（--sat），底部让出「底部导航 + 手势条」 */
+    padding: calc(var(--sat, 0px) + 16px) 10px calc(76px + var(--sab, 0px));
   }
   /* 手机端：灰色背景块紧贴弹窗外框，消除间距 */
   :deep(.dictation-dialog) .el-dialog__body {
@@ -1067,6 +2174,8 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 1023px) {
   /* 手机/竖屏平板（≤1023px）：听写播放弹窗全屏显示；iPad 横屏（≥1024px）走电脑端布局 */
+  /* 内容区顶部不再额外留白：单词卡片 / 播放面板整体贴近上方（原 2vh 会把两张卡片往下推） */
+  .dictation-dialog .el-dialog__body { padding-top: 0; }
   .dictation-dialog {
     position: fixed !important;
     top: 0 !important;
@@ -1076,7 +2185,9 @@ onBeforeUnmount(() => {
     margin: 0 !important;
     width: 100vw !important;
     max-width: 100vw !important;
+    height: 100vh !important;
     height: 100dvh !important;
+    max-height: 100vh !important;
     max-height: 100dvh !important;
     border-radius: 0 !important;
     border: none;
@@ -1091,8 +2202,9 @@ onBeforeUnmount(() => {
     transition: background 0.5s ease;
     display: flex;
     flex-direction: column;
-    padding-top: calc(env(safe-area-inset-top, 0) + 32px);
-    padding-bottom: env(safe-area-inset-bottom, 0);
+    /* 顶部留白收紧：两张卡片（单词卡片 + 播放面板）整体上移，不再被 32px 额外留白往下推 */
+    padding-top: calc(var(--sat, 0px) + 12px);
+    padding-bottom: var(--sab, 0px);
   }
   .dictation-dialog .el-dialog__header {
     padding: 0;
@@ -1105,6 +2217,11 @@ onBeforeUnmount(() => {
     height: 48px;
     padding: 0;
     justify-content: space-between;
+  }
+  /* 手机端：返回 / 音量按钮在补偿值基础上再上移一点（更贴近状态栏） */
+  .dictation-dialog .el-dialog__header .dict-back-btn,
+  .dictation-dialog .el-dialog__header .dict-volume-btn {
+    top: -8px;
   }
   .dictation-dialog .el-dialog__header .dict-back-btn {
     width: 40px;
@@ -1385,6 +2502,9 @@ body.home-glass .el-main > .main-inner {
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
+  /* 禁止浏览器滚动锚定：卡片异步加载 / 路由切换时浏览器会按锚点自动调 scrollTop，
+     会把首页内容顶到吸顶菜单下面（看上去与菜单重叠），刷新才恢复 */
+  overflow-anchor: none;
 }
 @keyframes homeMeshFloat {
   0%   { transform: translate3d(0, 0, 0) scale(1); }

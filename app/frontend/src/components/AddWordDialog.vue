@@ -5,7 +5,8 @@
     align-center
     append-to-body
     :show-close="false"
-    class="add-word-dialog"
+    class="add-word-dialog glass-dialog"
+    modal-class="glass-overlay"
     @open="onOpen"
     @closed="onClosed"
   >
@@ -79,10 +80,12 @@
           </div>
         </div>
         <el-form-item prop="word" required style="margin-top: 8px">
+          <!-- 高度由 CSS 撑满弹窗剩余空间（不用 autosize，避免内联 height 覆盖） -->
           <el-input
             v-model="form.word"
+            class="word-textarea"
             type="textarea"
-            :autosize="{ minRows: 4, maxRows: 20 }"
+            resize="none"
             :placeholder="wordPlaceholder"
             maxlength="500"
             show-word-limit
@@ -106,6 +109,13 @@ import { ref, reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Upload, Delete } from '@element-plus/icons-vue'
 import dictationApi from '@/api/dictation'
+import {
+  parseWordbankInput,
+  parseWordLines,
+  formatWordLines,
+  mergeWordRows,
+  ocrResultToRows,
+} from '@/utils/wordbank-text'
 
 // 年级预置选项：一年级上学期 ~ 高中三年级下学期
 const GRADE_PRESET = (() => {
@@ -178,70 +188,42 @@ const rules = {
   }, trigger: 'blur' }],
 }
 
-// 词语输入框提示：按科目给出示例，说明分隔符与「词语：注释」写法
-// 注意：空格不是分隔符（含空格的内容整体算一个词语），故提示中不提空格
+// 词语输入框提示：格式与「导入词库」完全一致（词语：拼音：释义），
+// 但添加时年级和名称是手动选择/填写的，不需要在文本里写「年级；」「名称；」
 const wordPlaceholder = computed(() => {
   if (props.subject === 'english') {
     return [
-      '一行一个，格式：单词：注释（中间用冒号隔开）',
+      '格式与导入一致，一行一个：单词：音标：词性.释义（音标可省略，释义须带词性）',
       '例：',
-      'price：n.价格',
-      'apple：n.苹果',
-      'beautiful：adj.美丽的',
+      'apple：/ˈæpl/：n.苹果',
+      'beautiful：/ˈbjuːtɪfl/：adj.美丽的',
+      'run：v.跑；奔跑',
     ].join('\n')
   }
   return [
-    '一行一个，格式：词语：注释（中间用冒号隔开）',
+    '格式与导入一致，一行一个：词语：拼音：释义（拼音、释义可省略）',
     '例：',
-    '葡萄：一种酸甜可口的水果',
-    '蜿蜒：弯弯曲曲地延伸的样子',
-    '春眠不觉晓：春天的早晨不知不觉天就亮了',
+    '蔚蓝：wèi lán：像晴朗天空那样的颜色',
+    '徘徊：pái huái：在一个地方来回地走',
+    '崎岖：山路不平',
   ].join('\n')
 })
 
-// 词语分隔规则：
-// - 换行、顿号、中文逗号、英文逗号 为"词语分隔符"，用于区分多个词语；
-// - 分号 ; ； 不再是分隔符；
-// - 空格不再作为分隔符，含空格的内容整体算一个词语（如 "the USA"、"USA PR"）；
-// - 中英文均支持用 "词语：注释" 或 "词语；注释"（：= ； 均可）声明注释，
-//   注释直接存入表格的「注释」列。
-// 例：
-//   the USA\nUSA PR\nChina Asia          => 3 个词语：the USA / USA PR / China Asia
-//   蜿蜒：弯弯曲曲，延伸的样子          => 1 个词语，注释「弯弯曲曲，延伸的样子」（注释内逗号不切分）
-//   苹果、香蕉                         => 2 个词语（无冒号的行按顿号/逗号切分）
+// 词语解析：与词库导入共用同一套规则（见 utils/wordbank-text.js）
+// - 一行一个，列之间用中文冒号「：」分隔，格式「词语：拼音/音标：释义」；
+// - 拼音/音标、释义都可省略；两列时中文内容自动识别为释义；
+// - 没有冒号的行仍支持用顿号/逗号一次输入多个词语；
+// - 空格不是分隔符（"the USA" 整体算一个词语）。
 function splitWords(text) {
-  const result = []
-  const lines = (text || '')
-    .split(/\n+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  // 把一段文本解析成词语（：/ ； 之后为注释）
-  function pushSeg(seg) {
-    const m = seg.match(/^(.+?)[：;；](.+)$/)
-    if (m) {
-      const word = m[1].trim()
-      const translation = m[2].trim()
-      if (word) result.push({ word, translation })
-    } else {
-      result.push({ word: seg })
-    }
-  }
-  for (const line of lines) {
-    // 含注释分隔符的行：整体作为一个词语，避免注释内部的顿号/逗号被误切成多个词
-    if (/[：;；]/.test(line)) {
-      pushSeg(line)
-      continue
-    }
-    // 不含注释分隔符的行：按顿号/逗号切分为多个词语
-    for (const seg of line.split(/[、，,]+/).map((s) => s.trim()).filter(Boolean)) {
-      pushSeg(seg)
-    }
-  }
-  return result
+  return parseWordLines(text, props.subject)
 }
 
 function onWordInput(val) {
   form.word = val
+  // 支持直接粘贴整份导入模板：自动把「年级；」「名称；」填进对应控件
+  const parsed = parseWordbankInput(val, props.subject)
+  if (parsed.grade && !form.grade) form.grade = parsed.grade
+  if (parsed.unit && !form.newName.trim()) form.newName = parsed.unit
 }
 
 function clearWord() {
@@ -257,20 +239,18 @@ async function onOcrFileChange(e) {
   if (!file) return
   ocrLoading.value = true
   try {
-    const res = await dictationApi.ocrImport(file)
-    const words = res.words || []
-    if (!words.length) {
+    const res = await dictationApi.ocrImport(file, props.subject)
+    // 识别结果统一成「词语：拼音/音标：释义」结构化行（与导入格式一致）
+    const rows = ocrResultToRows(res, props.subject)
+    if (!rows.length) {
       ElMessage.warning('未从图片中识别到词语，请手动输入或换一张更清晰的图片')
       return
     }
-    // 与已有输入合并：原有文本按行 + 识别词，去重保序
-    const existing = splitWords(form.word).map((x) => (typeof x === 'object' ? x.word : x))
-    const merged = [...existing]
-    for (const w of words) {
-      if (!merged.includes(w)) merged.push(w)
-    }
-    form.word = merged.join('\n')
-    ElMessage.success(`已识别 ${words.length} 个词语，请确认后点「添加」`)
+    // 与已有输入合并：按词语去重保序，再统一格式回填输入框
+    const merged = mergeWordRows(splitWords(form.word), rows)
+    form.word = formatWordLines(merged, props.subject)
+    onWordInput(form.word)
+    ElMessage.success(`已识别 ${rows.length} 个词语，请确认后点「添加」`)
   } catch (err) {
     const detail = err?.response?.data?.detail || err?.message || '请确认 OCR 服务可用'
     ElMessage.error('图片识别失败：' + detail)
@@ -335,16 +315,25 @@ async function submit() {
   }
   submitting.value = true
   try {
-    // 永远是新建单元：传名称，后端按 id 自增生成 Y0002 等新文件
-    await dictationApi.addWords({
+    // 传名称给后端：本年级已有同名单元时直接并入该单元（不再重复建卡片），
+    // 没有才新建 Y0002 等新单元
+    // 词语按统一格式「词语：拼音/音标：释义」提交三列（拼音/音标留空则由后端生成）
+    const res = await dictationApi.addWords({
       subject: props.subject,
       grade: form.grade,
       unit: form.newName.trim(),
-      words: list.map((x) =>
-        typeof x === 'object' ? { word: x.word, translation: x.translation || '' } : x
-      ),
+      words: list.map((x) => {
+        const row = { word: x.word, translation: x.translation || '' }
+        if (props.subject === 'english') row.phonetic = x.phonetic || ''
+        else row.pinyin = x.pinyin || ''
+        return row
+      }),
     })
-    ElMessage.success(`成功添加 ${list.length} 个词语`)
+    ElMessage.success(
+      res?.merged_unit
+        ? `成功添加 ${list.length} 个词语（本年级已有同名单元，已并入该单元）`
+        : `成功添加 ${list.length} 个词语`,
+    )
     saveLastGrade(form.grade)
     emit('added')
     visible.value = false
@@ -360,7 +349,7 @@ async function submit() {
 .add-form {
   padding: 4px 2px;
 }
-/* 词语输入框由 el-input autosize 控制高度，自适应内容 */
+/* 词语输入框高度由弹窗剩余空间决定（见下方全局样式 .word-textarea） */
 .opt-name {
   flex: 1;
 }
@@ -396,25 +385,19 @@ async function submit() {
 
 <!-- 弹窗全局样式：el-dialog append-to-body 挂到 body，scoped 无法命中 -->
 <style>
+/* 外观走全局 .glass-dialog + .el-overlay.glass-overlay（styles/theme.css）：
+   与首页 body.home-glass 同一套做法——渐变铺在视口级遮罩层，弹窗本体半透明磨砂，
+   底部/安全区透出的都是同一块背景，不再是一整块不透明色。 */
 .add-word-dialog {
+  max-height: calc(100vh - 10vh);
   max-height: calc(100dvh - 10vh);
   min-height: 60vh;
   display: flex;
   flex-direction: column;
-  background:
-    radial-gradient(circle at 14% 24%, rgba(120, 110, 255, 0.42), transparent 46%),
-    radial-gradient(circle at 86% 30%, rgba(255, 130, 200, 0.34), transparent 48%),
-    radial-gradient(circle at 28% 86%, rgba(90, 200, 255, 0.32), transparent 50%),
-    radial-gradient(circle at 72% 68%, rgba(255, 200, 120, 0.24), transparent 50%),
-    linear-gradient(135deg, var(--bg-a, #8e9cf6) 0%, var(--bg-b, #a9c8ff) 50%, var(--bg-c, #e3b8f0) 100%) !important;
   border-radius: 16px;
-  box-shadow: 0 20px 60px rgba(31, 41, 55, 0.25);
 }
 .add-word-dialog .el-dialog__body {
   background: transparent;
-}
-.add-word-dialog .el-overlay {
-  background: transparent !important;
 }
 /* 自定义 header：标题居左，关闭按钮居右（与词语管理弹窗一致） */
 .add-word-header {
@@ -448,7 +431,60 @@ async function submit() {
 }
 .add-word-dialog .el-dialog__body {
   overflow-y: auto;
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /* 内边距不叠加到高度上，否则 flex 拉伸时会溢出、出现多余滚动条 */
+  box-sizing: border-box;
+}
+/* ===== 词语输入框自适应弹窗高度 =====
+   链路：dialog(body flex:1) → .add-form → .el-form → 最后一个 form-item → content → textarea，
+   每一层都用 flex 传递高度，textarea 撑满剩余空间，弹窗变高/变矮时随之伸缩。 */
+.add-word-dialog .add-form {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  padding: 0;
+}
+.add-word-dialog .add-form .el-form {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 最后一个表单项（词语 / 句子）吃掉剩余高度 */
+.add-word-dialog .add-form .el-form > .el-form-item:last-child {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+.add-word-dialog .add-form .el-form > .el-form-item:last-child .el-form-item__content {
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+  align-items: stretch;
+}
+.add-word-dialog .word-textarea.el-textarea {
+  position: relative;
+  flex: 1 1 auto;
+  display: block;
+  width: 100%;
+  min-height: 120px;
+}
+/* 绝对定位填满容器：不依赖百分比高度解析，容器被 flex 拉多高就填多高 */
+.add-word-dialog .word-textarea .el-textarea__inner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100% !important;
+  resize: none;
+  box-sizing: border-box;
 }
 @media (max-width: 768px) {
   /* 手机端：添加单词弹窗全屏显示 */
@@ -461,13 +497,16 @@ async function submit() {
     margin: 0 !important;
     width: 100vw !important;
     max-width: 100vw !important;
-    height: 100dvh !important;
-    max-height: 100dvh !important;
+    /* 不用 100vh/100dvh 写死高度：WebView 里 dvh 可能小于实际可视高度，
+       底部会露出一条与弹窗背景不同的浅色带（手势条区域看起来不透明）。
+       改由 top/bottom 拉伸铺满，磨砂玻璃才能一直铺到手势条下面。 */
+    height: auto !important;
+    max-height: none !important;
     border-radius: 0 !important;
     display: flex;
     flex-direction: column;
-    padding-top: env(safe-area-inset-top, 0);
-    padding-bottom: env(safe-area-inset-bottom, 0);
+    padding-top: var(--sat, 0px);
+    padding-bottom: var(--sab, 0px);
   }
   .add-word-dialog .el-dialog__header {
     padding: 14px 16px 8px;

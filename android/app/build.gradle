@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.example.slhub'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.example.slhub'
+        minSdk 24
+        targetSdk 34
+        versionCode project.hasProperty('VERSION_CODE') ? VERSION_CODE.toInteger() : 1
+        versionName project.hasProperty('VERSION_NAME') ? VERSION_NAME : '1.0.1'
+    }
+
+    // 固定签名：容器构建每次用项目内同一把密钥，覆盖安装不再要求卸载重装。
+    // 签名密码支持环境变量覆盖（构建机可注入私有值）；回退值为历史内置密码，
+    // 保证未配置环境变量时构建不断——正式分发前建议设置 SLHUB_STORE_PASS/SLHUB_KEY_PASS。
+    def envOr = { String fallback, String name -> System.getenv(name) ?: fallback }
+    signingConfigs {
+        debug {
+            storeFile rootProject.file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+        release {
+            storeFile rootProject.file('slhub.keystore')
+            storePassword envOr('slhub2026', 'SLHUB_STORE_PASS')
+            keyAlias 'slhub'
+            keyPassword envOr('slhub2026', 'SLHUB_KEY_PASS')
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    applicationVariants.all { variant ->
+        variant.outputs.all {
+            outputFileName = "${rootProject.name}-${variant.versionName}.apk"
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+}

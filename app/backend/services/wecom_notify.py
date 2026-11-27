@@ -3,7 +3,7 @@
 发送「按钮交互型」模板卡片（template_card / button_interaction），用于听写上传图片后
 推送通知：标题为卡片名、副标题为科目+年级，并提供跳转当前听写记录页与查看听写照片的按钮。
 
-配置（存于数据库 settings 表，由设置页维护）：
+配置（存于 data/settings.json，由设置页维护）：
     wecom_corp_id      企业 ID（corpid）
     wecom_agent_id     应用 agentid
     wecom_secret       应用 Secret（敏感，走 set_secret/get_secret）
@@ -148,7 +148,7 @@ def notify_dictation_image(
     返回是否发送成功（未配置/失败返回 False，但不抛异常）。
     """
     if not is_configured():
-        logger.info("[企业微信通知] 未配置，跳过听写图片通知 subject=%s grade=%s unit=%s", subject, grade, unit)
+        logger.debug("[企业微信通知] 未配置，跳过听写图片通知 subject=%s grade=%s unit=%s", subject, grade, unit)
         return False
 
     image_url = _build_image_url(subject, grade, unit)
@@ -203,7 +203,7 @@ def notify_dictation_image(
     payload["enable_duplicate_check"] = 1
     payload["duplicate_check_interval"] = 1800
 
-    logger.info("[企业微信通知] 准备发送 payload: %s", _redact_payload(payload))
+    logger.debug("[企业微信通知] 准备发送 payload: %s", _redact_payload(payload))
 
     token = _get_access_token(_get("wecom_corp_id"), database.get_secret("wecom_secret") or "")
     if not token:
@@ -294,7 +294,7 @@ def test_wecom_connection(
     }
     # 接收成员固定为所有人 @all（与正式通知一致）
     payload["touser"] = "@all"
-    logger.info("[企业微信测试] 准备发送 payload: %s", payload)
+    logger.debug("[企业微信测试] 准备发送 payload: %s", payload)
     try:
         resp = requests.post(_WECOM_SEND_URL + token, json=payload, timeout=10)
         data = resp.json()

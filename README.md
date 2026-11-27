@@ -20,7 +20,7 @@
 services:
   slhub:
     # 已发布镜像 (docker hub)
-    image: gldl137/slhub:1.0.1
+    image: gldl137/slhub:1.2
     # 本地构建 (二选一, 注释掉上面 image 行后启用):
     # build:
     #   context: ./app

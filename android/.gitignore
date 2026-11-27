@@ -1,0 +1,24 @@
+*.iml
+.gradle/
+/local.properties
+/.idea
+/build
+/app/build
+/app/release
+.externalNativeBuild
+.cxx
+
+# 签名密钥（含明文密码，绝不能入库）
+*.keystore
+*.jks
+
+# 构建产物
+*.apk
+*.aar
+*.ap_
+*.hprof
+
+# Android Studio 产生的空标记文件
+Compilation
+Run
+Task

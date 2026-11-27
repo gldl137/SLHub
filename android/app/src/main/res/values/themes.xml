@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 隐藏系统 ActionBar，全屏 WebView 承载前端。
+         系统栏透明：页面渐变直接铺到状态栏 / 手势条后面（沉浸式，见 SystemBars.applyImmersive）。
+         连接设置页是原生表单，由 SystemBars.applyBase 在代码里改回不透明纯色。 -->
+    <style name="Theme.SLHub" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">@color/slhub_brand</item>
+        <item name="colorPrimaryDark">@color/slhub_page_bg</item>
+        <item name="colorAccent">@color/slhub_brand</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/slhub_page_bg</item>
+        <item name="android:colorBackground">@color/slhub_page_bg</item>
+    </style>
+
+    <!-- 启动/连接页： AmcdHub 风格深色沉浸，系统栏透明，渐变铺到栏后 -->
+    <style name="Theme.SLHub.Login" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">@color/slhub_brand</item>
+        <item name="colorPrimaryDark">@color/slhub_login_bg</item>
+        <item name="colorAccent">@color/slhub_brand</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@drawable/bg_login_gradient</item>
+        <item name="android:colorBackground">@color/slhub_login_bg</item>
+    </style>
+</resources>

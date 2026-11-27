@@ -11,6 +11,12 @@
 @property --bg-c { syntax: '<color>'; inherits: true; initial-value: #e3d4f6; }
 
 :root {
+  /* 安全区（状态栏 / 底部 gesture bar）：统一走变量，方便两端共用一套布局。
+     浏览器回退到 env(safe-area-inset-*)；Android WebView 里 env() 恒为 0，
+     由套壳 APK 在页面加载后注入同名变量（--sat / --sab）覆盖。 */
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+
   /* 主色：学习蓝 / 活力绿 */
   --brand: #3b6cff;
   --brand-soft: #eaf0ff;
@@ -126,6 +132,56 @@ body {
   font-weight: 600;
 }
 
+/* ============================================================
+   弹窗「首页同款」毛玻璃（与 views/Chinese/Dictation.vue 的 body.home-glass 完全一致）
+   首页的做法是：彩色光斑 + 渐变画在视口级容器（body / #app）上，页面内容保持透明，
+   所以内容滚到哪都透出同一块背景，不会出现实色断层。
+   弹窗同理：渐变画在遮罩层（.el-overlay 是 fixed inset:0，等同视口）上，
+   弹窗本体只做半透明白磨砂（同首页 .topbar），
+   弹窗底部 / 安全区 / 四周空白都透出同一块背景，底部不再是一整块不透明色。
+   用法：<el-dialog modal-class="glass-overlay" class="... glass-dialog">
+   ============================================================ */
+.el-overlay.glass-overlay {
+  background:
+    radial-gradient(circle at 14% 22%, rgba(120, 110, 255, 0.30), transparent 46%),
+    radial-gradient(circle at 86% 28%, rgba(255, 130, 200, 0.24), transparent 48%),
+    radial-gradient(circle at 26% 84%, rgba(90, 200, 255, 0.22), transparent 50%),
+    radial-gradient(circle at 74% 70%, rgba(255, 200, 120, 0.18), transparent 50%),
+    linear-gradient(135deg, var(--bg-a, #8e9cf6) 0%, var(--bg-b, #a9c8ff) 50%, var(--bg-c, #e3b8f0) 100%) !important;
+}
+/* 叠在已有毛玻璃遮罩之上的次级弹窗（添加 / 编辑 / 更多操作 / 图片预览）：
+   遮罩保持透明，仍能看到下层弹窗，不重复铺第二层背景 */
+.el-overlay.glass-overlay-clear {
+  background: transparent !important;
+}
+/* 弹窗本体：半透明白 + 强模糊（与首页顶栏 body.home-glass .topbar 同款） */
+.glass-dialog {
+  background: rgba(255, 255, 255, 0.26) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 20px 60px rgba(31, 41, 55, 0.25);
+}
+.glass-dialog .el-dialog__header,
+.glass-dialog .el-dialog__body,
+.glass-dialog .el-dialog__footer {
+  background: transparent;
+}
+/* 弹窗内的表格同样半透明，避免「表格白块」把底部渐变整片盖住 */
+.glass-dialog .el-table {
+  --el-table-bg-color: transparent;
+  --el-table-tr-bg-color: rgba(255, 255, 255, 0.18);
+  --el-table-header-bg-color: rgba(255, 255, 255, 0.38);
+  --el-table-row-hover-bg-color: rgba(255, 255, 255, 0.5);
+  --el-table-border-color: rgba(255, 255, 255, 0.55);
+  background: transparent;
+}
+.glass-dialog .el-table--striped .el-table__body tr.el-table__row--striped td.el-table__cell {
+  background: rgba(255, 255, 255, 0.16);
+}
+
 /* 下拉选项挂在 body，需全局样式：词库选择项内音标/翻译左对齐排列 */
 .el-select-dropdown__item {
   display: flex;
@@ -183,8 +239,33 @@ button,
   :root {
     --el-font-size-base: 15px;
   }
-  /* 弹窗底部按钮避开 iPhone 底部 home indicator 安全区 */
+  /* 弹窗底部按钮避开底部安全区（iPhone home indicator / 安卓手势条） */
   .el-dialog__footer {
-    padding-bottom: calc(16px + env(safe-area-inset-bottom)) !important;
+    padding-bottom: calc(16px + var(--sab, 0px)) !important;
+  }
+  /* 顶部消息提示整体下移，避开状态栏/刘海（浏览器里为 env 值，桌面为 0） */
+  .el-message {
+    margin-top: var(--sat, 0px);
+  }
+}
+
+/* ===== 桌面端隐藏页面滚动条（只隐藏外观，滚动/滚轮/触控板照常）=====
+   页面实际滚动发生在 .main-inner（首页毛玻璃）或 .el-main（其它页），
+   右边那条竖条在浅色渐变背景上很突兀，这里统一藏掉。
+   手机端（<768px）不处理，原生滚动条本来就不显示。 */
+@media (min-width: 769px) {
+  html,
+  body,
+  .main-inner,
+  .el-main {
+    scrollbar-width: none; /* Firefox */
+    -ms-overflow-style: none; /* 旧 Edge / IE */
+  }
+  html::-webkit-scrollbar,
+  body::-webkit-scrollbar,
+  .main-inner::-webkit-scrollbar,
+  .el-main::-webkit-scrollbar {
+    width: 0;
+    height: 0;
   }
 }

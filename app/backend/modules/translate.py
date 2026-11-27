@@ -57,6 +57,18 @@ def _simplify(text: str) -> str:
     return (text or "").strip()
 
 
+# 词性缩写：n. / v. / adj. / adv. / prep. / pron. / conj. / num. / int. / art. / aux. / abbr. ...
+_POS_RE = re.compile(
+    r"(^|[；;，,、\s])(n|v|vt|vi|adj|adv|prep|pron|conj|num|int|art|aux|abbr|phr)\.",
+    re.IGNORECASE,
+)
+
+
+def has_pos(text: str) -> bool:
+    """判断释义是否带词性缩写前缀（如 "n.苹果"、"adj.美丽的；漂亮的"）。"""
+    return bool(_POS_RE.search(text or ""))
+
+
 # 记录最近一次 _http_get_json 失败的类型，供调用方打印精确日志。
 # 结构：{"kind": "network"|"notfound"|"httperr", "code": int|None, "url": str}
 _last_http_fail: dict | None = None
@@ -90,7 +102,7 @@ def _http_get_json(url: str, timeout: int = 5, retries: int = 2) -> dict | list 
             if e.code == 404:
                 # 404 属“查询不到”，不视为接口故障，直接返回
                 _last_http_fail = {"kind": "notfound", "code": e.code, "url": url}
-                logger.info("查询不到(404) %s %s: %s", e.code, url[:60], e.reason)
+                logger.debug("查询不到(404) %s %s: %s", e.code, url[:60], e.reason)
                 return None
             if 500 <= e.code < 600 and attempt < retries:
                 # 5xx 服务器临时错误，重试（如 502 Bad Gateway 偶发）
@@ -133,14 +145,21 @@ def en_to_zh(word: str, force: bool = False) -> str:
         if entries:
             entry = entries[0] or {}
             explain = entry.get("explain") or entry.get("translate") or ""
-            logger.info("原始接口 explain 字段 [%s] -> %r", word, explain)
+            logger.debug("原始接口 explain 字段 [%s] -> %r", word, explain)
             result = _simplify(explain)
+            # 释义统一带词性缩写（n. / v. / adj. ...）：接口返回没有词性时，
+            # 用 AI 生成一版带词性的释义（AI 不可用则保留接口原文，不影响主流程）
+            if result and not has_pos(result):
+                ai_result = en_translate_ai(word)
+                if ai_result and has_pos(ai_result):
+                    logger.debug("接口释义缺少词性，改用 AI 带词性释义 [%s] -> %s", word, ai_result)
+                    result = ai_result
     elif data is None and _last_http_fail:
         # 翻译接口失败，记录原因（连接不上/查询不到/接口错误），不阻断流程
         if _last_http_fail["kind"] == "network":
             logger.warning("翻译接口连接不上，翻译为空 [%s]", word)
         elif _last_http_fail["kind"] == "notfound":
-            logger.info("翻译接口查询不到(404) [%s]", word)
+            logger.debug("翻译接口查询不到(404) [%s]", word)
         else:
             logger.warning("翻译接口错误 %s [%s]", _last_http_fail["code"], word)
 
@@ -149,11 +168,11 @@ def en_to_zh(word: str, force: bool = False) -> str:
         if _last_http_fail and _last_http_fail["kind"] == "network":
             logger.warning("翻译接口连接不上，降级调用 AI 生成中文意思 [%s]", word)
         elif _last_http_fail and _last_http_fail["kind"] == "notfound":
-            logger.info("翻译接口查询不到(404)，降级调用 AI 生成中文意思 [%s]", word)
+            logger.debug("翻译接口查询不到(404)，降级调用 AI 生成中文意思 [%s]", word)
         elif _last_http_fail and _last_http_fail["kind"] == "server":
             logger.warning("翻译接口服务器错误(%s)，降级调用 AI 生成中文意思 [%s]", _last_http_fail["code"], word)
         else:
-            logger.info("翻译接口无结果，降级调用 AI 生成中文意思 [%s]", word)
+            logger.debug("翻译接口无结果，降级调用 AI 生成中文意思 [%s]", word)
         result = en_translate_ai(word)
 
     _CACHE[key] = result
@@ -208,15 +227,15 @@ def en_phonetic(word: str, force: bool = False) -> str:
         if _last_http_fail and _last_http_fail["kind"] == "network":
             logger.warning("音标接口连接不上，降级调用 AI 生成音标 [%s]", word)
         elif _last_http_fail and _last_http_fail["kind"] == "notfound":
-            logger.info("音标接口查询不到(404)，降级调用 AI 生成音标 [%s]", word)
+            logger.debug("音标接口查询不到(404)，降级调用 AI 生成音标 [%s]", word)
         elif _last_http_fail and _last_http_fail["kind"] == "server":
             logger.warning("音标接口服务器错误(%s)，降级调用 AI 生成音标 [%s]", _last_http_fail["code"], word)
         else:
-            logger.info("音标接口无结果，降级调用 AI 生成音标 [%s]", word)
+            logger.debug("音标接口无结果，降级调用 AI 生成音标 [%s]", word)
         result = en_phonetic_ai(word)
 
     _PHONETIC_CACHE[key] = result
-    logger.info("音标结果 [%s] -> %s", word, result or "(空)")
+    logger.debug("音标结果 [%s] -> %s", word, result or "(空)")
     return result
 
 
@@ -306,7 +325,7 @@ def _call_ai_chat(
         return ""
     base = (base_url.rstrip("/") if base_url else ai_base_url())
     model_name = model if model else ai_model()
-    logger.info("调用 AI 接口 base=%s model=%s json=%s 输入=%s", base, model_name, json_mode, user_content[:40])
+    logger.debug("调用 AI 接口 base=%s model=%s json=%s 输入=%s", base, model_name, json_mode, user_content[:40])
     url = base + "/chat/completions"
     payload = {
         "model": model_name,
@@ -386,15 +405,18 @@ def _call_ai_definition(word: str) -> dict:
 
 
 def en_translate_ai(word: str) -> str:
-    """调用 AI 将英文单词翻译成中文释义（含常用词性、简洁释义）。
+    """调用 AI 将英文单词翻译成中文释义（必须带词性缩写）。
 
-    作为翻译接口查询不到时的兜底。返回纯文本；失败或为空时返回空字符串。
+    返回格式固定为「词性.中文释义」，如「n.苹果」「adj.美丽的；漂亮的」。
+    作为翻译接口查询不到、或接口释义不带词性时的兜底。失败或为空时返回空字符串。
     """
     system = (
-        "你是一名英语翻译。请将给定的英文单词或短语翻译成中文，给出准确、简洁的"
-        "中文释义。若常见，请包含词性（如 n./v./adj.）和一个常用中文意思；"
-        "多义词只列最常用 1-2 个义项。只输出中文释义本身，不要包含英文单词、"
-        "引号、序号或额外说明，长度控制在 60 字以内。"
+        "你是一名英语词典编辑。请把给定的英文单词或短语译成中文释义，"
+        "输出格式必须是「词性缩写.中文释义」，词性只能用常见缩写："
+        "n. / v. / vt. / vi. / adj. / adv. / prep. / pron. / conj. / num. / int. / art. / aux.；"
+        "如「n.苹果」「adj.美丽的；漂亮的」「v.跑；奔跑」。"
+        "多词性只取最常用的一个词性，最多列 1-2 个义项，义项之间用中文分号「；」分隔。"
+        "只输出该格式本身，不要英文单词、引号、序号、括号或任何说明文字，长度控制在 60 字以内。"
     )
     return _call_ai_chat(system, word, json_mode=False)
 

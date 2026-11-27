@@ -10,9 +10,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import random
 import re
-import time
 from pathlib import Path
 
 import config
@@ -28,6 +29,31 @@ from utils import audio_converter
 # 不会热生效。这是有意为之的取舍：避免每次生成都重复探测 ffmpeg，且音频文件名
 # 一旦生成即固定，热切换会导致已缓存文件与新后缀不一致。
 AUDIO_EXT = ".opus" if audio_converter.ffmpeg_available() else ".mp3"
+
+# 同一音频文件的生成串行化。
+# 不加锁时并发请求同一个词会出现：A 刚创建空/半截 mp3 → B 判定「文件已存在」直接返回成功 →
+# A 因 403 失败后执行清理把文件删掉 → B 转码时源文件已不存在（日志表现为
+# 「[TTS] 生成成功」紧跟「[Convert] 源文件不存在或为空」）。
+_FILE_LOCKS: dict[str, asyncio.Lock] = {}
+
+# 失败重试的退避间隔（秒）：403 多为微软侧限流/风控，原地立刻重试基本还是 403，
+# 拉长间隔并加随机抖动成功率更高。索引 = 已失败次数。
+_RETRY_DELAYS = (1.0, 3.0, 7.0)
+
+# Edge TTS 走的是逆向的网页接口，并发就是风控的头号触发条件：
+# 所有真实合成请求全局串行（同一时刻只允许一个 WebSocket 会话）。
+# 代价是整册词表批量生成会慢一些（每词约 1-2 秒），但这是保住成功率的前提。
+_TTS_SEMAPHORE = asyncio.Semaphore(1)
+
+
+def _file_lock(path: Path) -> asyncio.Lock:
+    """取某个音频文件对应的进程内锁（同名文件共享一把锁）。"""
+    key = str(path)
+    lock = _FILE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _FILE_LOCKS[key] = lock
+    return lock
 
 
 def safe_filename(text: str) -> str:
@@ -69,11 +95,19 @@ async def generate_audio_to(text: str, voice: str, out_path) -> bool:
     【原始 MP3 生成逻辑，保持不变】
     返回是否成功；失败时清理可能残留的空/半截文件。供调用方自行决定
     音频的物理存放位置（例如与单元 JSON 同目录存放）。
+    同名文件的并发生成会被串行化（见 _file_lock）。
     """
     if not text:
         return False
     out_path = Path(out_path)
-    if out_path.exists():
+    async with _file_lock(out_path):
+        return await _generate_audio_unlocked(text, voice, out_path)
+
+
+async def _generate_audio_unlocked(text: str, voice: str, out_path: Path) -> bool:
+    """真正干活的版本：不加锁，调用方必须已持有 out_path 的锁。"""
+    # 只有「存在且非空」才算已完成：并发下可能存在别人刚建好还没写完的空文件
+    if out_path.exists() and out_path.stat().st_size > 0:
         return True
 
     # 延迟导入：edge-tts 仅在容器内安装，缺失时由前端浏览器 TTS 兜底
@@ -85,12 +119,18 @@ async def generate_audio_to(text: str, voice: str, out_path) -> bool:
 
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        # 网络抖动重试一次，降低偶发失败导致的静音
         last_exc: Exception | None = None
-        for attempt in range(2):
+        # 退避重试：403 是微软侧限流/风控，间隔拉长 + 抖动后才有机会通过
+        for attempt in range(len(_RETRY_DELAYS) + 1):
             try:
-                communicate = edge_tts.Communicate(text, voice)
-                await communicate.save(str(out_path))
+                # 语速由 config.TTS_RATE 统一配置（听写场景默认 -10%，稍慢更清晰）
+                rate = (getattr(config, "TTS_RATE", "") or "").strip()
+                async with _TTS_SEMAPHORE:
+                    if rate:
+                        communicate = edge_tts.Communicate(text, voice, rate=rate)
+                    else:
+                        communicate = edge_tts.Communicate(text, voice)
+                    await communicate.save(str(out_path))
                 # 兜底：save 可能创建 0 字节空文件却不抛异常（如 403 部分写入）
                 if out_path.exists() and out_path.stat().st_size == 0:
                     out_path.unlink(missing_ok=True)
@@ -98,12 +138,18 @@ async def generate_audio_to(text: str, voice: str, out_path) -> bool:
                 return True
             except Exception as exc:  # 网络异常等
                 last_exc = exc
-                if attempt < 1:
-                    time.sleep(1)
                 # 任何失败都清理可能残留的空/半截文件，避免前端拿到 0 字节 mp3 触发 416
                 if out_path.exists():
                     out_path.unlink(missing_ok=True)
-                logger.warning("TTS 生成失败(第%d次) [%s]: %s", attempt + 1, text, exc)
+                if attempt < len(_RETRY_DELAYS):
+                    delay = _RETRY_DELAYS[attempt] + random.uniform(0, 0.6)
+                    logger.warning("TTS 生成失败(第%d次) [%s]: %s（%.1fs 后重试）",
+                                   attempt + 1, text, exc, delay)
+                    # 用 asyncio.sleep 而非 time.sleep：后者会卡住整个事件循环，
+                    # 让同一批其它词的请求一起变慢
+                    await asyncio.sleep(delay)
+                else:
+                    logger.warning("TTS 生成失败(第%d次) [%s]: %s", attempt + 1, text, exc)
         logger.error("TTS 生成最终失败 [%s]: %s", text, last_exc)
         return False
     except Exception as exc:  # 目录创建等意外
@@ -130,35 +176,41 @@ async def generate_audio_opus(text: str, voice: str, out_path) -> bool:
     # 规整为当前目标格式后缀（调用方可能传 .mp3 或 .opus）
     if out_path.suffix.lower() != AUDIO_EXT:
         out_path = out_path.with_suffix(AUDIO_EXT)
-    if out_path.exists() and out_path.stat().st_size > 0:
+
+    # 整个流程（MP3 生成 + 转码 + 回退改名）按最终文件串行，
+    # 否则同一词的并发请求会在「转码时源 MP3 已被另一个请求删掉」处踩空。
+    async with _file_lock(out_path):
+        if out_path.exists() and out_path.stat().st_size > 0:
+            return True
+
+        # 无 ffmpeg：直接输出 MP3（AUDIO_EXT 此时即为 .mp3）
+        if not audio_converter.ffmpeg_available():
+            # 注意：这里必须用不加锁的版本——外层已持有同一把锁，再调加锁版会死锁
+            ok = await _generate_audio_unlocked(text, voice, out_path)
+            if ok:
+                logger.debug("[TTS] 生成成功 [%s]（无 ffmpeg，输出 MP3）", text)
+            return ok
+
+        # 有 ffmpeg：先生成临时 MP3，再转 Opus
+        tmp_path = out_path.with_suffix(".mp3")
+        async with _file_lock(tmp_path):
+            ok = await _generate_audio_unlocked(text, voice, tmp_path)
+        if not ok:
+            logger.error("[TTS] 生成失败 [%s]", text)
+            return False
+        logger.debug("[TTS] 生成成功 [%s]", text)
+
+        # 转换层：MP3 -> Opus（失败不抛异常，回退保留 MP3）
+        converted = audio_converter.convert_mp3_to_opus(tmp_path, out_path)
+        if not converted:
+            logger.error("[Convert] Opus 转换失败，回退保留 MP3: %s", tmp_path)
+            # 回退：若目标是 .opus 但转码失败，改以 MP3 作为最终文件
+            if out_path.suffix.lower() == ".opus" and tmp_path.exists():
+                try:
+                    tmp_path.rename(out_path.with_suffix(".mp3"))
+                except OSError:
+                    pass
         return True
-
-    # 无 ffmpeg：直接输出 MP3（AUDIO_EXT 此时即为 .mp3）
-    if not audio_converter.ffmpeg_available():
-        ok = await generate_audio_to(text, voice, out_path)
-        if ok:
-            logger.info("[TTS] 生成成功 [%s]（无 ffmpeg，输出 MP3）", text)
-        return ok
-
-    # 有 ffmpeg：先生成临时 MP3，再转 Opus
-    tmp_path = out_path.with_suffix(".mp3")
-    ok = await generate_audio_to(text, voice, tmp_path)
-    if not ok:
-        logger.error("[TTS] 生成失败 [%s]", text)
-        return False
-    logger.info("[TTS] 生成成功 [%s]", text)
-
-    # 转换层：MP3 -> Opus（失败不抛异常，回退保留 MP3）
-    converted = audio_converter.convert_mp3_to_opus(tmp_path, out_path)
-    if not converted:
-        logger.error("[Convert] Opus 转换失败，回退保留 MP3: %s", tmp_path)
-        # 回退：若目标是 .opus 但转码失败，改以 MP3 作为最终文件
-        if out_path.suffix.lower() == ".opus" and tmp_path.exists():
-            try:
-                tmp_path.rename(out_path.with_suffix(".mp3"))
-            except OSError:
-                pass
-    return True
 
 
 async def generate_audio(text: str, voice: str | None = None, subpath: str = "") -> str:
@@ -174,7 +226,7 @@ async def generate_audio(text: str, voice: str | None = None, subpath: str = "")
 
     filename = _audio_path(text, voice, subpath)
     # 兼容入口：未指定具体路径时，落到 config/audio 下（业务代码已改用 generate_audio_opus 自行指定路径）。
-    out_path = config.CONFIG_DIR / "audio" / filename
+    out_path = config.DICTATION_DIR / "audio" / filename
     ok = await generate_audio_opus(text, voice, out_path)
     if ok:
         return f"{config.AUDIO_URL_PREFIX}/{filename}"

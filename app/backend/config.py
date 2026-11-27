@@ -5,7 +5,7 @@
 from pathlib import Path
 
 # 应用版本号（设置界面展示，单一真源）
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.2"
 
 # 项目根目录：backend 目录的上一级（/app）
 BASE_DIR = Path(__file__).resolve().parent
@@ -15,30 +15,41 @@ ROOT_DIR = BASE_DIR.parent
 DATA_DIR = ROOT_DIR / "data"
 
 # data 下其他子目录
-CONFIG_DIR = DATA_DIR / "config"      # 配置 / 数据目录（词库、音频、试听均在此）
+# 听写数据目录：现在只放音频（词语/单元/统计都在 database.sqlite），
+# 另有试听音频与可选的 app.json 覆盖配置
+DICTATION_DIR = DATA_DIR / "dictation"
+# 旧目录名 data/config：升级时自动改名，避免词库与音频"消失"
+_LEGACY_DATA_DIR = DATA_DIR / "config"
+if _LEGACY_DATA_DIR.exists() and not DICTATION_DIR.exists():
+    try:
+        _LEGACY_DATA_DIR.rename(DICTATION_DIR)
+    except OSError:
+        pass
+# 兼容旧代码里的 config.CONFIG_DIR 写法
+CONFIG_DIR = DICTATION_DIR
+
 TEMP_DIR = DATA_DIR / "Temp"          # 听写记录照片等临时文件（重置/删除听写记录时一并清除）
 
 # 上述目录下的具体文件
-APP_CONFIG_FILE = CONFIG_DIR / "app.json"      # 应用配置文件（可选，可覆盖默认值）
+APP_CONFIG_FILE = DICTATION_DIR / "app.json"      # 应用配置文件（可选，可覆盖默认值）
 
-# 语文 / 英语 词库（作为配置数据，统一放在 config 目录下）
-CHINESE_JSON = CONFIG_DIR / "chinese.json"
+# 语文 / 英语 数据根（词语已入库，这里只放各单元的音频；CHINESE_JSON 仅用于旧数据迁移）
+CHINESE_JSON = DICTATION_DIR / "chinese.json"
 SUBJECT_DATA_DIR = {
-    "chinese": CONFIG_DIR / "chinese",
-    "english": CONFIG_DIR / "english",
+    "chinese": DICTATION_DIR / "chinese",
+    "english": DICTATION_DIR / "english",
 }
 
-# 语音试听音频目录（也属于配置目录的一部分，对外经 /audio-static/preview 提供）
-PREVIEW_DIR = CONFIG_DIR / "preview"
+# 语音试听音频目录（对外经 /audio-static/preview 提供）
+PREVIEW_DIR = DICTATION_DIR / "preview"
 
 # OCR 服务（VisionHub）地址，调用其 /ocr 接口识别图片中的文字。
-# 可由 data/config/app.json 的 ocr.url 覆盖（跨主机部署时填容器可达地址）。
+# 可由 data/dictation/app.json 的 ocr.url 覆盖（跨主机部署时填容器可达地址）。
 OCR_SERVICE_URL = "http://localhost:1010"
 
-# 音频与单元 JSON 同目录存放：每个单元一个目录
-#   {SUBJECT_DATA_DIR[subject]}/{grade}/{unit}/{unit}.json   （词语数据）
-#   {SUBJECT_DATA_DIR[subject]}/{grade}/{unit}/{hash}.mp3    （该单元词语语音）
-# 因此音频根目录即各 subject 的数据根目录。
+# 音频按单元分目录存放（词语数据在数据库 words 表里）
+#   {SUBJECT_DATA_DIR[subject]}/{grade}/{unit}/{id}_{词语}.opus   （该单元词语语音）
+# 历史版本的 {unit}/{unit}.json 会在启动时导入数据库并改名 .json.migrated 留档。
 #
 # 对外静态访问前缀为 /audio-static，按 subject 分别挂载到对应数据根，
 # URL 形如：/audio-static/{subject}/{grade}/{unit}/{hash}.mp3
@@ -74,6 +85,11 @@ DEFAULT_ENGLISH_REVEAL = False
 CHINESE_VOICE = "zh-CN-XiaoxiaoNeural"
 ENGLISH_VOICE = "en-GB-SoniaNeural"
 
+# TTS 语速微调（edge-tts 的 rate 参数，形如 "-10%" / "+0%"）。
+# 听写场景语速略慢更清晰；注意：改这里不会自动重生成已存在的音频（文件名不含 rate），
+# 需要「重新生成音频」才会按新语速产出。
+TTS_RATE = "-10%"
+
 # 年级 / 单元 显示名映射（集中管理，避免散落到业务代码）
 GRADE_NAMES = {
     "grade1": "一年级上册",
@@ -87,7 +103,7 @@ UNIT_NAMES = {
 
 
 # --------------------------------------------------------------------------- #
-# 输入配置文件加载：data/config/app.json 可覆盖上述默认值
+# 输入配置文件加载：data/dictation/app.json 可覆盖上述默认值
 # --------------------------------------------------------------------------- #
 def _load_app_config() -> dict:
     """读取输入配置文件，缺失或格式错误时返回空字典（沿用默认值）。"""
@@ -134,8 +150,54 @@ if _app_cfg:
     _tts = _app_cfg.get("tts") or {}
     CHINESE_VOICE = _tts.get("chinese_voice", CHINESE_VOICE)
     ENGLISH_VOICE = _tts.get("english_voice", ENGLISH_VOICE)
+    TTS_RATE = _tts.get("rate", TTS_RATE)
 
     API_PREFIX = _app_cfg.get("api_prefix", API_PREFIX)
 
     _ocr = _app_cfg.get("ocr") or {}
     OCR_SERVICE_URL = _ocr.get("url", OCR_SERVICE_URL)
+
+
+# --------------------------------------------------------------------------- #
+# 系统设置（data/settings.json，与 database.sqlite 同级）
+# --------------------------------------------------------------------------- #
+# 启动时会按这份定义生成/补齐占位文件：缺哪个键就补哪个默认值，已有值不覆盖。
+# 值统一以字符串写入 JSON（布尔写 "true"/"false"，与设置页保存格式一致）。
+SETTINGS_DEFAULTS = {
+    # 听写参数
+    "dictation_count": DEFAULT_DICTATION_COUNT,
+    "dictation_repeat": DEFAULT_READ_TIMES,
+    "dictation_random": DEFAULT_DICTATION_SETTINGS["random"],
+    "chinese_interval": DEFAULT_PLAY_INTERVAL,
+    "english_interval": DEFAULT_PLAY_INTERVAL,
+    "chinese_random": DEFAULT_CHINESE_RANDOM,
+    "english_random": DEFAULT_ENGLISH_RANDOM,
+    "chinese_reveal": DEFAULT_CHINESE_REVEAL,
+    "english_reveal": DEFAULT_ENGLISH_REVEAL,
+    "dictation_seen_last": True,
+    # 语音音色
+    "chinese_voice": CHINESE_VOICE,
+    "english_voice": ENGLISH_VOICE,
+    # 词典 / AI / OCR 接口（留空表示用内置默认或未配置）
+    "translate_url": "",
+    "phonetic_url": "",
+    "ai_base_url": "",
+    "ai_api_key": "",
+    "ai_model": "",
+    "ocr_url": "",
+    # 企业微信通知
+    "public_url": "",
+    "wecom_corp_id": "",
+    "wecom_agent_id": "",
+    "wecom_secret": "",
+    # MQTT 每日学习播报（Home Assistant 订阅后由小爱同学朗读）
+    "mqtt_enabled": False,
+    "mqtt_broker": "",
+    "mqtt_port": "1883",
+    "mqtt_user": "",
+    "mqtt_password": "",
+    "mqtt_topic": "slhub/dictation/daily",
+    "mqtt_report_hour": 20,
+    "mqtt_report_minute": 0,
+    "mqtt_last_report_date": "",
+}

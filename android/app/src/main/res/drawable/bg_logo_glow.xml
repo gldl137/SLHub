@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Logo 背后紫色柔光：两层半透明圆角方形 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#1A9E7AF5" />
+            <corners android:radius="26dp" />
+        </shape>
+    </item>
+    <item android:left="10dp" android:top="10dp" android:right="10dp" android:bottom="10dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#2A9E7AF5" />
+            <corners android:radius="20dp" />
+        </shape>
+    </item>
+</layer-list>
